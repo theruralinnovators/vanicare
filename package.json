@@ -4,6 +4,9 @@
   "private": true,
   "description": "VaniCare — Voice-first rural medical translation PWA bridging regional Indian dialects and doctors",
   "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "scripts": {
     "dev": "concurrently -k -n API,WEB -c cyan,green \"tsx watch server/index.ts\" \"vite\"",
     "build": "vite build && tsc -p tsconfig.server.json",
