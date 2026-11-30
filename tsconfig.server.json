@@ -10,6 +10,6 @@
     "skipLibCheck": true,
     "resolveJsonModule": true
   },
-  "include": ["server/**/*.ts", "src/data/seedDialects.ts", "src/types/vanicare.ts"],
+  "include": ["server/**/*.ts", "api/**/*.ts", "src/data/seedDialects.ts", "src/types/vanicare.ts"],
   "exclude": ["server/verify.ts"]
 }

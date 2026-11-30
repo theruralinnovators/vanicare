@@ -19,7 +19,7 @@ import type {
   TranscriptionSource,
 } from '../src/types/vanicare.js';
 
-const app = express();
+export const app = express();
 const PORT = Number(process.env.PORT || 3001);
 
 app.use(cors());
@@ -408,15 +408,17 @@ app.get('/api/tts', async (req, res) => {
   }
 });
 
-// Serve built frontend in production
-const distDir = path.resolve(process.cwd(), 'dist');
-if (fs.existsSync(distDir)) {
-  app.use(express.static(distDir));
-  app.get('*', (_req, res) => {
-    res.sendFile(path.join(distDir, 'index.html'));
+// Serve built frontend in local/VM production (Vercel CDN serves dist/ directly)
+if (!process.env.VERCEL) {
+  const distDir = path.resolve(process.cwd(), 'dist');
+  if (fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, () => {
+    console.log(`VaniCare API server listening on http://localhost:${PORT}`);
   });
 }
-
-app.listen(PORT, () => {
-  console.log(`VaniCare API server listening on http://localhost:${PORT}`);
-});

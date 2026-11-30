@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { SEED_DIALECTS, SEED_MAPPINGS } from '../src/data/seedDialects.js';
 import type { DialectProfile, DialectTermMapping } from '../src/types/vanicare.js';
@@ -8,7 +9,9 @@ interface DialectDataset {
   mappings: DialectTermMapping[];
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = process.env.VERCEL
+  ? path.join(os.tmpdir(), 'vanicare-data')
+  : path.resolve(process.cwd(), 'data');
 const DATA_FILE = path.join(DATA_DIR, 'runtime-dialects.json');
 
 function createInitialData(): DialectDataset {
@@ -37,10 +40,14 @@ export function loadDataset(): DialectDataset {
 }
 
 export function saveDataset(dataset: DialectDataset): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  try {
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    fs.writeFileSync(DATA_FILE, JSON.stringify(dataset, null, 2), 'utf-8');
+  } catch (err) {
+    console.warn('[store] Could not persist runtime dataset to disk:', err);
   }
-  fs.writeFileSync(DATA_FILE, JSON.stringify(dataset, null, 2), 'utf-8');
 }
 
 export function getDictionaryContextForDialect(dialectId: string, dataset: DialectDataset): string[] {
