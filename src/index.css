@@ -1,0 +1,31 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  body {
+    background-color: #fffbf5;
+    color: #0f172a;
+    font-family: 'Plus Jakarta Sans', 'Noto Sans', 'Noto Sans Kannada', 'Noto Sans Devanagari',
+      'Noto Sans Tamil', system-ui, -apple-system, sans-serif;
+  }
+}
+
+@keyframes speakerBounce {
+  0%, 100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.speaker-bar {
+  animation: speakerBounce 0.75s ease-in-out infinite;
+  transform-origin: center;
+}

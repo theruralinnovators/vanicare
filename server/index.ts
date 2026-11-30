@@ -1,0 +1,422 @@
+import 'dotenv/config';
+import express from 'express';
+import cors from 'cors';
+import path from 'node:path';
+import fs from 'node:fs';
+import { getDictionaryContextForDialect, loadDataset, saveDataset } from './store.js';
+import { transcribeWithWisprFlow } from './wisprService.js';
+import { translateDialectTranscript } from './translationService.js';
+import {
+  transcribeDoctorAudioWithGemini,
+  translateDoctorReplyWithGemini,
+} from './geminiService.js';
+import { synthesizeSpeechAudio } from './ttsService.js';
+import type {
+  DialectProfile,
+  DialectTermMapping,
+  DoctorLanguageCode,
+  SymptomCategory,
+  TranscriptionSource,
+} from '../src/types/vanicare.js';
+
+const app = express();
+const PORT = Number(process.env.PORT || 3001);
+
+app.use(cors());
+app.use(express.json({ limit: '12mb' }));
+
+function getHealthPayload() {
+  const geminiConfigured = Boolean(process.env.GEMINI_API_KEY?.trim());
+  const openaiConfigured = Boolean(process.env.OPENAI_API_KEY?.trim());
+  const elevenLabsConfigured = Boolean(process.env.ELEVENLABS_API_KEY?.trim().startsWith('sk_'));
+  return {
+    ok: true,
+    service: 'VaniCare API',
+    geminiConfigured,
+    openaiConfigured,
+    elevenLabsConfigured,
+    llmConfigured: geminiConfigured || openaiConfigured,
+  };
+}
+
+app.get('/api/health', (_req, res) => {
+  res.json(getHealthPayload());
+});
+
+app.post('/api/config', (req, res) => {
+  const { geminiApiKey, openaiApiKey, elevenLabsApiKey } = req.body as {
+    geminiApiKey?: string;
+    openaiApiKey?: string;
+    elevenLabsApiKey?: string;
+  };
+
+  if (typeof elevenLabsApiKey === 'string' && elevenLabsApiKey.trim()) {
+    const trimmed = elevenLabsApiKey.trim();
+    if (!trimmed.startsWith('sk_')) {
+      res.status(400).json({
+        error:
+          'ElevenLabs API keys must start with "sk_". Looks like an API Key ID was entered instead of the secret key.',
+      });
+      return;
+    }
+    process.env.ELEVENLABS_API_KEY = trimmed;
+  }
+  if (typeof geminiApiKey === 'string') {
+    process.env.GEMINI_API_KEY = geminiApiKey.trim();
+  }
+  if (typeof openaiApiKey === 'string') {
+    process.env.OPENAI_API_KEY = openaiApiKey.trim();
+  }
+
+  // Persist updated runtime keys to .env (gitignored) so restarts preserve them
+  try {
+    const envLines = [
+      `PORT=${process.env.PORT || 3001}`,
+      `GEMINI_API_KEY=${process.env.GEMINI_API_KEY || ''}`,
+      `GEMINI_MODEL=${process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'}`,
+      `ELEVENLABS_API_KEY=${process.env.ELEVENLABS_API_KEY || ''}`,
+      `ELEVENLABS_MODEL_ID=${process.env.ELEVENLABS_MODEL_ID || 'eleven_multilingual_v2'}`,
+      `ELEVENLABS_VOICE_ID=${process.env.ELEVENLABS_VOICE_ID || ''}`,
+      `OPENAI_API_KEY=${process.env.OPENAI_API_KEY || ''}`,
+      `VOLUNTEER_DELETE_PASSWORD=${process.env.VOLUNTEER_DELETE_PASSWORD || 'scalarxflowhackathon'}`,
+    ];
+    fs.writeFileSync(path.resolve(process.cwd(), '.env'), envLines.join('\n') + '\n', 'utf-8');
+  } catch (err) {
+    console.warn('[config] Could not write .env:', err);
+  }
+
+  res.json(getHealthPayload());
+});
+
+app.get('/api/dialects', (_req, res) => {
+  const dataset = loadDataset();
+  res.json(dataset);
+});
+
+app.post('/api/dialects', (req, res) => {
+  const body = req.body as Partial<DialectProfile>;
+  if (!body.name?.trim() || !body.parentLanguage?.trim()) {
+    res.status(400).json({ error: 'Dialect name and parentLanguage are required.' });
+    return;
+  }
+  const dataset = loadDataset();
+  const id =
+    body.id?.trim() ||
+    `${body.parentLanguage.toLowerCase().slice(0, 3)}-${body.name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '')}-${Date.now().toString(36).slice(-3)}`;
+
+  const existing = dataset.dialects.find((d) => d.id === id);
+  if (existing) {
+    res.json({ dialect: existing, dataset });
+    return;
+  }
+
+  const newDialect: DialectProfile = {
+    id,
+    name: body.name.trim(),
+    nativeName: body.nativeName?.trim() || body.name.trim(),
+    parentLanguage: body.parentLanguage.trim(),
+    region: body.region?.trim() || 'Rural Community',
+    bcp47: body.bcp47?.trim() || 'hi-IN',
+    accentColor: body.accentColor || 'emerald',
+    voicePrompt:
+      body.voicePrompt?.trim() || 'Tap the big microphone button and describe how you feel.',
+    isCustom: true,
+  };
+
+  dataset.dialects.push(newDialect);
+  saveDataset(dataset);
+  res.status(201).json({ dialect: newDialect, dataset });
+});
+
+app.post('/api/mappings', (req, res) => {
+  const body = req.body as Partial<DialectTermMapping>;
+  if (!body.dialectId || !body.localPhrase?.trim() || !body.medicalMeaning?.trim()) {
+    res.status(400).json({ error: 'dialectId, localPhrase, and medicalMeaning are required.' });
+    return;
+  }
+
+  const dataset = loadDataset();
+  const tokens =
+    body.dictionaryTokens && body.dictionaryTokens.length > 0
+      ? body.dictionaryTokens
+      : Array.from(
+          new Set([
+            body.localPhrase.trim(),
+            ...body.localPhrase
+              .trim()
+              .split(/\s+/)
+              .filter((w) => w.length >= 3),
+          ])
+        );
+
+  const medical = body.medicalMeaning.trim();
+  const newMapping: DialectTermMapping = {
+    id: body.id || `vol-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    dialectId: body.dialectId,
+    conceptKey: body.conceptKey,
+    localPhrase: body.localPhrase.trim(),
+    nativeScript: body.nativeScript?.trim() || body.localPhrase.trim(),
+    medicalMeaning: medical,
+    category: (body.category as SymptomCategory) || 'General',
+    severity: body.severity || 'routine',
+    clinicalTranslations: body.clinicalTranslations || {
+      en: `Patient reports: ${medical}.`,
+      hi: `मरीज़ को यह समस्या है: ${medical}।`,
+      kn: `ರೋಗಿಗೆ ಈ ತೊಂದರೆ ಇದೆ: ${medical}.`,
+      ta: `நோயாளிக்கு இந்த அறிகுறி உள்ளது: ${medical}.`,
+    },
+    dictionaryTokens: tokens,
+    sampleAudioDataUrl: body.sampleAudioDataUrl,
+    contributor: body.contributor?.trim() || 'Community Volunteer',
+    upvotes: body.upvotes ?? 1,
+    verified: body.verified ?? false,
+    createdAt: new Date().toISOString(),
+  };
+
+  dataset.mappings.unshift(newMapping);
+  saveDataset(dataset);
+
+  res.status(201).json({
+    mapping: newMapping,
+    dictionaryContext: getDictionaryContextForDialect(body.dialectId, dataset),
+  });
+});
+
+app.post('/api/mappings/:id/upvote', (req, res) => {
+  const dataset = loadDataset();
+  const mapping = dataset.mappings.find((m) => m.id === req.params.id);
+  if (!mapping) {
+    res.status(404).json({ error: 'Mapping not found.' });
+    return;
+  }
+  mapping.upvotes += 1;
+  if (mapping.upvotes >= 3) {
+    mapping.verified = true;
+  }
+  saveDataset(dataset);
+  res.json({ mapping });
+});
+
+app.delete('/api/mappings/:id', (req, res) => {
+  const body = (req.body || {}) as { password?: string };
+  const providedPassword =
+    typeof body.password === 'string'
+      ? body.password
+      : String(req.headers['x-delete-password'] || '');
+
+  const expectedPassword = process.env.VOLUNTEER_DELETE_PASSWORD?.trim() || 'scalarxflowhackathon';
+
+  if (!providedPassword || providedPassword !== expectedPassword) {
+    res.status(403).json({ error: 'Incorrect deletion password.' });
+    return;
+  }
+
+  const dataset = loadDataset();
+  const target = dataset.mappings.find((m) => m.id === req.params.id);
+  const nextMappings = dataset.mappings.filter((m) => m.id !== req.params.id);
+
+  if (nextMappings.length !== dataset.mappings.length) {
+    dataset.mappings = nextMappings;
+    saveDataset(dataset);
+  }
+
+  res.json({
+    ok: true,
+    deletedId: req.params.id,
+    dictionaryContext: target ? getDictionaryContextForDialect(target.dialectId, dataset) : [],
+  });
+});
+
+app.post('/api/transcribe', async (req, res) => {
+  const {
+    audioBase64,
+    mimeType,
+    dialectId,
+    browserTranscript,
+    customDictionaryContext,
+    customMappings,
+  } = req.body as {
+    audioBase64?: string;
+    mimeType?: string;
+    dialectId: string;
+    browserTranscript?: string;
+    customDictionaryContext?: string[];
+    customMappings?: DialectTermMapping[];
+  };
+
+  const dataset = loadDataset();
+  const dialect = dataset.dialects.find((d) => d.id === dialectId) || dataset.dialects[0];
+  const mergedMappings = customMappings?.length
+    ? [...customMappings, ...dataset.mappings.filter((m) => !customMappings.some((c) => c.id === m.id))]
+    : dataset.mappings;
+
+  const dialectMappings = mergedMappings.filter((m) => m.dialectId === dialect.id);
+  const serverDict = getDictionaryContextForDialect(dialect.id, {
+    dialects: dataset.dialects,
+    mappings: mergedMappings,
+  });
+  const dictionaryContext = Array.from(
+    new Set([...(customDictionaryContext || []), ...serverDict])
+  );
+
+  const result = await transcribeWithWisprFlow({
+    audioBase64,
+    mimeType,
+    dialectId: dialect.id,
+    dialectName: dialect.name,
+    bcp47: dialect.bcp47,
+    dictionaryContext,
+    browserTranscript,
+    dialectMappings,
+  });
+
+  res.json(result);
+});
+
+app.post('/api/translate', async (req, res) => {
+  const {
+    transcript,
+    transcriptionSource = 'demo-fallback',
+    dictionaryContextUsed = [],
+    dialectId,
+    targetLanguage = 'en',
+    customMappings,
+    customDialect,
+  } = req.body as {
+    transcript: string;
+    transcriptionSource?: TranscriptionSource;
+    dictionaryContextUsed?: string[];
+    dialectId: string;
+    targetLanguage: DoctorLanguageCode;
+    customMappings?: DialectTermMapping[];
+    customDialect?: DialectProfile;
+  };
+
+  if (!transcript?.trim()) {
+    res.status(400).json({ error: 'transcript is required.' });
+    return;
+  }
+
+  const dataset = loadDataset();
+  const dialect =
+    customDialect || dataset.dialects.find((d) => d.id === dialectId) || dataset.dialects[0];
+  const mergedMappings = customMappings?.length
+    ? [...customMappings, ...dataset.mappings.filter((m) => !customMappings.some((c) => c.id === m.id))]
+    : dataset.mappings;
+
+  const result = await translateDialectTranscript({
+    transcript,
+    transcriptionSource,
+    dictionaryContextUsed,
+    dialect,
+    targetLanguage,
+    mappings: mergedMappings,
+  });
+
+  res.json(result);
+});
+
+app.post('/api/doctor-reply', async (req, res) => {
+  const {
+    spokenDoctorText,
+    audioBase64,
+    mimeType,
+    doctorLanguageName = 'English',
+    doctorBcp47 = 'en-IN',
+    dialectId,
+    patientClinicalContext,
+  } = req.body as {
+    spokenDoctorText?: string;
+    audioBase64?: string;
+    mimeType?: string;
+    doctorLanguageName?: string;
+    doctorBcp47?: string;
+    dialectId?: string;
+    patientClinicalContext?: string;
+  };
+
+  let effectiveDoctorText = spokenDoctorText?.trim() || '';
+
+  if (!effectiveDoctorText && audioBase64) {
+    const transcribed = await transcribeDoctorAudioWithGemini({
+      audioBase64,
+      mimeType: mimeType || 'audio/webm',
+      doctorLanguageName,
+      bcp47: doctorBcp47,
+    });
+    if (transcribed) effectiveDoctorText = transcribed.trim();
+  }
+
+  if (!effectiveDoctorText) {
+    effectiveDoctorText =
+      'Drink clean boiled water with ORS and take medicine after eating food.';
+  }
+
+  const dataset = loadDataset();
+  const dialect = dataset.dialects.find((d) => d.id === dialectId) || dataset.dialects[0];
+
+  const translated = await translateDoctorReplyWithGemini({
+    spokenDoctorText: effectiveDoctorText,
+    dialectName: dialect.name,
+    parentLanguage: dialect.parentLanguage,
+    patientClinicalContext,
+  });
+
+  if (translated) {
+    res.json({
+      ...translated,
+      doctorPhrase: effectiveDoctorText,
+      bcp47: dialect.bcp47,
+      engine: 'gemini',
+    });
+    return;
+  }
+
+  res.json({
+    text: effectiveDoctorText,
+    speakText: effectiveDoctorText,
+    doctorPhrase: effectiveDoctorText,
+    bcp47: dialect.bcp47,
+    engine: 'fallback',
+  });
+});
+
+app.get('/api/tts', async (req, res) => {
+  const text = String(req.query.text || '').trim();
+  const rawLang = String(req.query.lang || 'en-IN').trim();
+
+  if (!text) {
+    res.status(400).json({ error: 'text query parameter is required.' });
+    return;
+  }
+
+  try {
+    const { buffer, provider } = await synthesizeSpeechAudio({
+      text,
+      bcp47: rawLang,
+    });
+    res.setHeader('Content-Type', 'audio/mpeg');
+    res.setHeader('X-VaniCare-TTS-Provider', provider);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.send(buffer);
+  } catch (err) {
+    console.warn('[tts] Failed to synthesize TTS audio:', err);
+    res.status(502).json({ error: 'TTS service unavailable' });
+  }
+});
+
+// Serve built frontend in production
+const distDir = path.resolve(process.cwd(), 'dist');
+if (fs.existsSync(distDir)) {
+  app.use(express.static(distDir));
+  app.get('*', (_req, res) => {
+    res.sendFile(path.join(distDir, 'index.html'));
+  });
+}
+
+app.listen(PORT, () => {
+  console.log(`VaniCare API server listening on http://localhost:${PORT}`);
+});

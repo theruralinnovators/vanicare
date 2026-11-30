@@ -1,0 +1,25 @@
+{
+  "name": "VaniCare — Voice-First Medical Translator",
+  "short_name": "VaniCare",
+  "description": "Zero-typing, voice-first rural medical dialect translator bridging regional Indian dialects and doctors.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#FFFBF5",
+  "theme_color": "#0F766E",
+  "categories": ["medical", "health", "accessibility"],
+  "icons": [
+    {
+      "src": "/icon-192.svg",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/icon-512.svg",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
