@@ -34,17 +34,7 @@ export function App() {
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
 
-  useEffect(() => {
-    const handleOnline = () => setIsOnline(true);
-    const handleOffline = () => setIsOnline(false);
-    window.addEventListener('online', handleOnline);
-    window.addEventListener('offline', handleOffline);
-
-    syncWithServer().then((merged) => {
-      setDialects(merged.dialects);
-      setMappings(merged.mappings);
-    });
-
+  const refreshHealthStatus = () => {
     fetch('/api/health')
       .then((res) => (res.ok ? res.json() : null))
       .then(
@@ -65,6 +55,20 @@ export function App() {
       .catch(() => {
         // Offline / client-only mode
       });
+  };
+
+  useEffect(() => {
+    const handleOnline = () => setIsOnline(true);
+    const handleOffline = () => setIsOnline(false);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+
+    syncWithServer().then((merged) => {
+      setDialects(merged.dialects);
+      setMappings(merged.mappings);
+    });
+
+    refreshHealthStatus();
 
     return () => {
       window.removeEventListener('online', handleOnline);
@@ -150,6 +154,7 @@ export function App() {
         elevenLabsConfigured={elevenLabsConfigured}
         isOnline={isOnline}
         onUpdateApiKeys={handleUpdateApiKeys}
+        onRefreshHealth={refreshHealthStatus}
       />
 
       <main className="max-w-4xl mx-auto px-3 sm:px-5 pt-4 sm:pt-6">

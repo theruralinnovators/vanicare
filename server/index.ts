@@ -44,6 +44,39 @@ app.get('/api/health', (_req, res) => {
   res.json(getHealthPayload());
 });
 
+function persistEnvFile(): void {
+  try {
+    const envLines = [
+      `PORT=${process.env.PORT || 3001}`,
+      `GEMINI_API_KEY=${process.env.GEMINI_API_KEY || ''}`,
+      `GEMINI_MODEL=${process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'}`,
+      `ELEVENLABS_API_KEY=${process.env.ELEVENLABS_API_KEY || ''}`,
+      `ELEVENLABS_MODEL_ID=${process.env.ELEVENLABS_MODEL_ID || 'eleven_multilingual_v2'}`,
+      `ELEVENLABS_VOICE_ID=${process.env.ELEVENLABS_VOICE_ID || ''}`,
+      `OPENAI_API_KEY=${process.env.OPENAI_API_KEY || ''}`,
+      `VOLUNTEER_DELETE_PASSWORD=${process.env.VOLUNTEER_DELETE_PASSWORD || 'scalarxflowhackathon'}`,
+    ];
+    fs.writeFileSync(path.resolve(process.cwd(), '.env'), envLines.join('\n') + '\n', 'utf-8');
+  } catch (err) {
+    console.warn('[config] Could not write .env:', err);
+  }
+}
+
+function maskApiKey(raw?: string): string | null {
+  const val = raw?.trim();
+  if (!val) return null;
+  if (val.length <= 8) return `${val.slice(0, 2)}***`;
+  return `${val.slice(0, 4)}...${val.slice(-4)}`;
+}
+
+function getMaskedAdminKeys() {
+  return {
+    gemini: maskApiKey(process.env.GEMINI_API_KEY),
+    elevenlabs: maskApiKey(process.env.ELEVENLABS_API_KEY),
+    openai: maskApiKey(process.env.OPENAI_API_KEY),
+  };
+}
+
 app.post('/api/config', (req, res) => {
   const { geminiApiKey, openaiApiKey, elevenLabsApiKey } = req.body as {
     geminiApiKey?: string;
@@ -69,23 +102,7 @@ app.post('/api/config', (req, res) => {
     process.env.OPENAI_API_KEY = openaiApiKey.trim();
   }
 
-  // Persist updated runtime keys to .env (gitignored) so restarts preserve them
-  try {
-    const envLines = [
-      `PORT=${process.env.PORT || 3001}`,
-      `GEMINI_API_KEY=${process.env.GEMINI_API_KEY || ''}`,
-      `GEMINI_MODEL=${process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite'}`,
-      `ELEVENLABS_API_KEY=${process.env.ELEVENLABS_API_KEY || ''}`,
-      `ELEVENLABS_MODEL_ID=${process.env.ELEVENLABS_MODEL_ID || 'eleven_multilingual_v2'}`,
-      `ELEVENLABS_VOICE_ID=${process.env.ELEVENLABS_VOICE_ID || ''}`,
-      `OPENAI_API_KEY=${process.env.OPENAI_API_KEY || ''}`,
-      `VOLUNTEER_DELETE_PASSWORD=${process.env.VOLUNTEER_DELETE_PASSWORD || 'scalarxflowhackathon'}`,
-    ];
-    fs.writeFileSync(path.resolve(process.cwd(), '.env'), envLines.join('\n') + '\n', 'utf-8');
-  } catch (err) {
-    console.warn('[config] Could not write .env:', err);
-  }
-
+  persistEnvFile();
   res.json(getHealthPayload());
 });
 
@@ -529,6 +546,41 @@ app.delete('/api/secret-chat', (req, res) => {
   }
   saveSecretChat([]);
   res.json({ ok: true, messages: [] });
+});
+
+app.get('/api/secret-chat/keys', (req, res) => {
+  const passcode = String(req.headers['x-secret-passcode'] || '').trim();
+  if (!isAdminChatPasscode(passcode)) {
+    res.status(403).json({ error: 'Admin password required.' });
+    return;
+  }
+  res.json({ keys: getMaskedAdminKeys() });
+});
+
+app.post('/api/config/clear', (req, res) => {
+  const { passcode, targets } = (req.body || {}) as {
+    passcode?: string;
+    targets?: Array<'gemini' | 'elevenlabs' | 'openai'>;
+  };
+  const headerPass = String(req.headers['x-secret-passcode'] || '').trim();
+  const effectivePass = (passcode || headerPass).trim();
+
+  if (!isAdminChatPasscode(effectivePass)) {
+    res.status(403).json({ error: 'Admin password required to remove API keys.' });
+    return;
+  }
+
+  const list = targets && targets.length > 0 ? targets : ['gemini', 'elevenlabs', 'openai'];
+  if (list.includes('gemini')) process.env.GEMINI_API_KEY = '';
+  if (list.includes('elevenlabs')) process.env.ELEVENLABS_API_KEY = '';
+  if (list.includes('openai')) process.env.OPENAI_API_KEY = '';
+
+  persistEnvFile();
+  res.json({
+    ok: true,
+    health: getHealthPayload(),
+    keys: getMaskedAdminKeys(),
+  });
 });
 
 // Serve built frontend in local/VM production (Vercel CDN serves dist/ directly)

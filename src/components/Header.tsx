@@ -17,6 +17,7 @@ interface HeaderProps {
     openaiApiKey?: string;
     elevenLabsApiKey?: string;
   }) => Promise<{ ok: boolean; error?: string }>;
+  onRefreshHealth: () => void;
 }
 
 export const Header: React.FC<HeaderProps> = ({
@@ -28,6 +29,7 @@ export const Header: React.FC<HeaderProps> = ({
   elevenLabsConfigured,
   isOnline,
   onUpdateApiKeys,
+  onRefreshHealth,
 }) => {
   const [showKeyModal, setShowKeyModal] = useState(false);
   const [geminiInput, setGeminiInput] = useState('');
@@ -412,6 +414,7 @@ export const Header: React.FC<HeaderProps> = ({
         <SecretChatModal
           passcode={activeChatSession.passcode}
           isAdmin={activeChatSession.isAdmin}
+          onKeysUpdated={onRefreshHealth}
           onClose={() => setActiveChatSession(null)}
         />
       )}
