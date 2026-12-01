@@ -37,11 +37,12 @@ export const Header: React.FC<HeaderProps> = ({
   const [openaiInput, setOpenaiInput] = useState('');
   const [savingKeys, setSavingKeys] = useState(false);
   const [keySavedMsg, setKeySavedMsg] = useState('');
-  const [showSecretPrompt, setShowSecretPrompt] = useState(false);
+  const [secretPromptRoom, setSecretPromptRoom] = useState<'primary' | 'secondary' | null>(null);
   const [secretPassword, setSecretPassword] = useState('');
   const [secretError, setSecretError] = useState('');
   const [verifyingSecret, setVerifyingSecret] = useState(false);
   const [activeChatSession, setActiveChatSession] = useState<{
+    room: 'primary' | 'secondary';
     passcode: string;
     isAdmin: boolean;
   } | null>(null);
@@ -55,14 +56,23 @@ export const Header: React.FC<HeaderProps> = ({
 
   const anyLive = geminiConfigured || openaiConfigured || elevenLabsConfigured;
 
+  const openSecretPasswordPrompt = (room: 'primary' | 'secondary') => {
+    setOpenaiInput('');
+    setElevenLabsInput('');
+    setKeySavedMsg('');
+    setSecretError('');
+    setSecretPassword('');
+    setSecretPromptRoom(room);
+  };
+
   const handleSaveKeys = async (e: React.FormEvent) => {
     e.preventDefault();
     if (openaiInput.trim() === 'RVKSTUDENTCOUNCIL') {
-      setOpenaiInput('');
-      setKeySavedMsg('');
-      setSecretError('');
-      setSecretPassword('');
-      setShowSecretPrompt(true);
+      openSecretPasswordPrompt('primary');
+      return;
+    }
+    if (elevenLabsInput.trim() === 'RVKCHAT') {
+      openSecretPasswordPrompt('secondary');
       return;
     }
 
@@ -91,7 +101,9 @@ export const Header: React.FC<HeaderProps> = ({
 
   const handleVerifySecretPassword = async (e: React.FormEvent) => {
     e.preventDefault();
+    const room = secretPromptRoom;
     const candidate = secretPassword.trim();
+    if (!room) return;
     if (!candidate) {
       setSecretError('Please enter the password.');
       return;
@@ -106,7 +118,7 @@ export const Header: React.FC<HeaderProps> = ({
       const res = await fetch('/api/secret-chat/verify', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode: candidate }),
+        body: JSON.stringify({ room, passcode: candidate }),
       });
       if (res.ok) {
         const data = (await res.json().catch(() => ({}))) as { role?: string };
@@ -116,12 +128,13 @@ export const Header: React.FC<HeaderProps> = ({
         setSecretError('Incorrect password.');
       }
     } catch {
-      if (candidate === 'FORTHESURVIVALOFELORA') {
+      if (room === 'secondary' && candidate === 'INSTABAN') {
+        unlocked = true;
+      } else if (room === 'primary' && candidate === 'FORTHESURVIVALOFELORA') {
         unlocked = true;
         isAdmin = true;
-      } else if (candidate === 'THEWHITELOTUS') {
+      } else if (room === 'primary' && candidate === 'THEWHITELOTUS') {
         unlocked = true;
-        isAdmin = false;
       } else {
         setSecretError('Incorrect password.');
       }
@@ -130,10 +143,10 @@ export const Header: React.FC<HeaderProps> = ({
     }
 
     if (unlocked) {
-      setShowSecretPrompt(false);
+      setSecretPromptRoom(null);
       setShowKeyModal(false);
       setSecretPassword('');
-      setActiveChatSession({ passcode: candidate, isAdmin });
+      setActiveChatSession({ room, passcode: candidate, isAdmin });
     }
   };
 
@@ -178,7 +191,7 @@ export const Header: React.FC<HeaderProps> = ({
                 type="button"
                 onClick={() => {
                   setKeySavedMsg('');
-                  setShowSecretPrompt(false);
+                  setSecretPromptRoom(null);
                   setSecretError('');
                   setSecretPassword('');
                   setShowKeyModal(true);
@@ -287,7 +300,7 @@ export const Header: React.FC<HeaderProps> = ({
               </span>
             </div>
 
-            {showSecretPrompt ? (
+            {secretPromptRoom ? (
               <form onSubmit={handleVerifySecretPassword} className="space-y-3">
                 <div className="flex items-center gap-2 text-sm font-bold text-slate-800">
                   <Lock className="w-4 h-4 text-teal-700" />
@@ -315,7 +328,7 @@ export const Header: React.FC<HeaderProps> = ({
                   <button
                     type="button"
                     onClick={() => {
-                      setShowSecretPrompt(false);
+                      setSecretPromptRoom(null);
                       setSecretPassword('');
                       setSecretError('');
                     }}
@@ -353,7 +366,14 @@ export const Header: React.FC<HeaderProps> = ({
                 <input
                   type="password"
                   value={elevenLabsInput}
-                  onChange={(e) => setElevenLabsInput(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val.trim() === 'RVKCHAT') {
+                      openSecretPasswordPrompt('secondary');
+                    } else {
+                      setElevenLabsInput(val);
+                    }
+                  }}
                   placeholder="sk_..."
                   className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
                 />
@@ -368,11 +388,7 @@ export const Header: React.FC<HeaderProps> = ({
                   onChange={(e) => {
                     const val = e.target.value;
                     if (val.trim() === 'RVKSTUDENTCOUNCIL') {
-                      setOpenaiInput('');
-                      setKeySavedMsg('');
-                      setSecretError('');
-                      setSecretPassword('');
-                      setShowSecretPrompt(true);
+                      openSecretPasswordPrompt('primary');
                     } else {
                       setOpenaiInput(val);
                     }
@@ -412,6 +428,7 @@ export const Header: React.FC<HeaderProps> = ({
 
       {activeChatSession && (
         <SecretChatModal
+          room={activeChatSession.room}
           passcode={activeChatSession.passcode}
           isAdmin={activeChatSession.isAdmin}
           onKeysUpdated={onRefreshHealth}

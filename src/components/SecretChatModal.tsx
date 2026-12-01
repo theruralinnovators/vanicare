@@ -15,20 +15,34 @@ interface MaskedKeys {
 }
 
 interface SecretChatModalProps {
+  room: 'primary' | 'secondary';
   passcode: string;
   isAdmin: boolean;
   onKeysUpdated?: () => void;
   onClose: () => void;
 }
 
-const LOCAL_CHAT_KEY = 'vanicare_secret_chat_v1';
+function getStorageKeys(room: 'primary' | 'secondary') {
+  return room === 'secondary'
+    ? {
+        chat: 'vanicare_secret_chat_room2_v1',
+        deleted: 'vanicare_secret_chat_room2_deleted_v1',
+        alias: 'vanicare_guest_alias_room2',
+      }
+    : {
+        chat: 'vanicare_secret_chat_v1',
+        deleted: 'vanicare_secret_chat_deleted_v1',
+        alias: 'vanicare_guest_alias',
+      };
+}
 
-function getOrCreateGuestAlias(isAdmin: boolean): string {
+function getOrCreateGuestAlias(room: 'primary' | 'secondary', isAdmin: boolean): string {
+  const keys = getStorageKeys(room);
   try {
-    const existing = sessionStorage.getItem('vanicare_guest_alias');
+    const existing = sessionStorage.getItem(keys.alias);
     if (existing) return existing;
     const generated = isAdmin ? 'Admin' : `Guest-${Math.floor(1000 + Math.random() * 9000)}`;
-    sessionStorage.setItem('vanicare_guest_alias', generated);
+    sessionStorage.setItem(keys.alias, generated);
     return generated;
   } catch {
     return isAdmin ? 'Admin' : 'Guest';
@@ -36,16 +50,42 @@ function getOrCreateGuestAlias(isAdmin: boolean): string {
 }
 
 export const SecretChatModal: React.FC<SecretChatModalProps> = ({
+  room,
   passcode,
   isAdmin,
   onKeysUpdated,
   onClose,
 }) => {
-  const [senderName, setSenderName] = useState<string>(() => getOrCreateGuestAlias(isAdmin));
+  const storage = getStorageKeys(room);
+  const isSecondary = room === 'secondary';
+
+  const getDeletedChatIds = (): Set<string> => {
+    try {
+      const raw = localStorage.getItem(storage.deleted);
+      const parsed = raw ? (JSON.parse(raw) as string[]) : [];
+      return new Set(Array.isArray(parsed) ? parsed : []);
+    } catch {
+      return new Set();
+    }
+  };
+
+  const addDeletedChatId = (id: string): void => {
+    try {
+      const ids = getDeletedChatIds();
+      ids.add(id);
+      localStorage.setItem(storage.deleted, JSON.stringify(Array.from(ids).slice(-200)));
+    } catch {
+      // ignore
+    }
+  };
+
+  const [senderName, setSenderName] = useState<string>(() => getOrCreateGuestAlias(room, isAdmin));
   const [messages, setMessages] = useState<ChatMessage[]>(() => {
     try {
-      const raw = localStorage.getItem(LOCAL_CHAT_KEY);
-      return raw ? (JSON.parse(raw) as ChatMessage[]) : [];
+      const raw = localStorage.getItem(storage.chat);
+      const parsed = raw ? (JSON.parse(raw) as ChatMessage[]) : [];
+      const deleted = getDeletedChatIds();
+      return parsed.filter((m) => !deleted.has(m.id));
     } catch {
       return [];
     }
@@ -60,25 +100,36 @@ export const SecretChatModal: React.FC<SecretChatModalProps> = ({
   });
   const [removingKey, setRemovingKey] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const mutatingRef = useRef(false);
 
   const persistLocal = (list: ChatMessage[]) => {
     try {
-      localStorage.setItem(LOCAL_CHAT_KEY, JSON.stringify(list.slice(-100)));
+      localStorage.setItem(storage.chat, JSON.stringify(list.slice(-100)));
     } catch {
       // ignore storage errors
     }
   };
 
+  const filterDeleted = (list: ChatMessage[]): ChatMessage[] => {
+    const deleted = getDeletedChatIds();
+    return list.filter((m) => !deleted.has(m.id));
+  };
+
   const fetchMessages = async () => {
+    if (mutatingRef.current) return;
     try {
-      const res = await fetch('/api/secret-chat', {
-        headers: { 'x-secret-passcode': passcode },
+      const res = await fetch(`/api/secret-chat?room=${room}`, {
+        headers: {
+          'x-secret-passcode': passcode,
+          'x-secret-room': room,
+        },
       });
-      if (!res.ok) return;
+      if (!res.ok || mutatingRef.current) return;
       const data = (await res.json()) as { messages?: ChatMessage[] };
-      if (Array.isArray(data.messages)) {
-        setMessages(data.messages);
-        persistLocal(data.messages);
+      if (Array.isArray(data.messages) && !mutatingRef.current) {
+        const cleaned = filterDeleted(data.messages);
+        setMessages(cleaned);
+        persistLocal(cleaned);
       }
     } catch {
       // Offline mode keeps local messages
@@ -104,7 +155,7 @@ export const SecretChatModal: React.FC<SecretChatModalProps> = ({
     if (isAdmin) fetchAdminKeys();
     const interval = window.setInterval(fetchMessages, 2500);
     return () => window.clearInterval(interval);
-  }, [passcode, isAdmin]);
+  }, [room, passcode, isAdmin]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -117,12 +168,13 @@ export const SecretChatModal: React.FC<SecretChatModalProps> = ({
 
     const cleanSender = senderName.trim() || (isAdmin ? 'Admin' : 'Guest');
     try {
-      sessionStorage.setItem('vanicare_guest_alias', cleanSender);
+      sessionStorage.setItem(storage.alias, cleanSender);
     } catch {
       // ignore
     }
 
     setSending(true);
+    mutatingRef.current = true;
     setDraft('');
 
     const optimistic: ChatMessage = {
@@ -138,8 +190,12 @@ export const SecretChatModal: React.FC<SecretChatModalProps> = ({
     try {
       const res = await fetch('/api/secret-chat', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'x-secret-room': room,
+        },
         body: JSON.stringify({
+          room,
           passcode,
           sender: cleanSender,
           text: cleanText,
@@ -148,59 +204,72 @@ export const SecretChatModal: React.FC<SecretChatModalProps> = ({
       if (res.ok) {
         const data = (await res.json()) as { messages?: ChatMessage[] };
         if (Array.isArray(data.messages)) {
-          setMessages(data.messages);
-          persistLocal(data.messages);
+          const cleaned = filterDeleted(data.messages);
+          setMessages(cleaned);
+          persistLocal(cleaned);
         }
       }
     } catch {
       // Optimistic local message already saved
     } finally {
+      mutatingRef.current = false;
       setSending(false);
     }
   };
 
   const handleDeleteMessage = async (id: string) => {
     if (!isAdmin) return;
+    mutatingRef.current = true;
+    addDeletedChatId(id);
     const nextLocal = messages.filter((m) => m.id !== id);
     setMessages(nextLocal);
     persistLocal(nextLocal);
 
     try {
-      const res = await fetch(`/api/secret-chat/${encodeURIComponent(id)}`, {
-        method: 'DELETE',
+      const res = await fetch('/api/secret-chat/delete', {
+        method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'x-secret-passcode': passcode,
+          'x-secret-room': room,
         },
-        body: JSON.stringify({ passcode }),
+        body: JSON.stringify({ room, passcode, id }),
       });
       if (res.ok) {
         const data = (await res.json()) as { messages?: ChatMessage[] };
         if (Array.isArray(data.messages)) {
-          setMessages(data.messages);
-          persistLocal(data.messages);
+          const cleaned = filterDeleted(data.messages);
+          setMessages(cleaned);
+          persistLocal(cleaned);
         }
       }
     } catch {
       // Offline deletion persisted locally
+    } finally {
+      mutatingRef.current = false;
     }
   };
 
   const handleClearAll = async () => {
     if (!isAdmin) return;
+    mutatingRef.current = true;
+    messages.forEach((m) => addDeletedChatId(m.id));
     setMessages([]);
     persistLocal([]);
     try {
-      await fetch('/api/secret-chat', {
-        method: 'DELETE',
+      await fetch('/api/secret-chat/clear', {
+        method: 'POST',
         headers: {
           'Content-Type': 'application/json',
           'x-secret-passcode': passcode,
+          'x-secret-room': room,
         },
-        body: JSON.stringify({ passcode }),
+        body: JSON.stringify({ room, passcode }),
       });
     } catch {
       // ignore
+    } finally {
+      mutatingRef.current = false;
     }
   };
 
@@ -240,20 +309,32 @@ export const SecretChatModal: React.FC<SecretChatModalProps> = ({
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="Private Chat Room"
+      aria-label={isSecondary ? 'Hidden Chat Room' : 'Private Chat Room'}
       className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
     >
-      <div className="bg-slate-900 text-slate-100 border border-teal-500/40 rounded-3xl max-w-lg w-full h-[82vh] max-h-[680px] flex flex-col shadow-2xl overflow-hidden">
+      <div
+        className={`bg-slate-900 text-slate-100 border rounded-3xl max-w-lg w-full h-[82vh] max-h-[680px] flex flex-col shadow-2xl overflow-hidden ${
+          isSecondary ? 'border-indigo-500/50' : 'border-teal-500/40'
+        }`}
+      >
         {/* Top Bar */}
         <div className="px-4 py-3 bg-slate-950/80 border-b border-slate-800 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
-            <span className="w-9 h-9 rounded-xl bg-teal-600/20 border border-teal-500/40 text-teal-300 flex items-center justify-center">
+            <span
+              className={`w-9 h-9 rounded-xl border flex items-center justify-center ${
+                isSecondary
+                  ? 'bg-indigo-600/20 border-indigo-500/40 text-indigo-300'
+                  : 'bg-teal-600/20 border-teal-500/40 text-teal-300'
+              }`}
+            >
               <MessageSquare className="w-5 h-5" />
             </span>
             <div>
               <h2 className="text-sm font-extrabold text-white flex items-center gap-1.5">
-                <span>Private Lounge</span>
-                <Lock className="w-3.5 h-3.5 text-teal-400" />
+                <span>{isSecondary ? 'Room Two' : 'Private Lounge'}</span>
+                <Lock
+                  className={`w-3.5 h-3.5 ${isSecondary ? 'text-indigo-400' : 'text-teal-400'}`}
+                />
                 {isAdmin && (
                   <span className="inline-flex items-center gap-1 text-[10px] font-extrabold uppercase px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-400/40">
                     <ShieldCheck className="w-3 h-3" />
@@ -264,6 +345,8 @@ export const SecretChatModal: React.FC<SecretChatModalProps> = ({
               <p className="text-[11px] text-slate-400">
                 {isAdmin
                   ? 'Admin moderation • Delete messages & spam API keys'
+                  : isSecondary
+                  ? 'Isolated channel • No sign-in required'
                   : 'Anonymous chat • No sign-in required'}
               </p>
             </div>
@@ -373,7 +456,9 @@ export const SecretChatModal: React.FC<SecretChatModalProps> = ({
             onChange={(e) => setSenderName(e.target.value)}
             maxLength={24}
             placeholder="Guest name..."
-            className="flex-1 bg-slate-800 border border-slate-700 focus:border-teal-500 focus:outline-none rounded-lg px-2.5 py-1 text-xs font-semibold text-white"
+            className={`flex-1 bg-slate-800 border border-slate-700 focus:outline-none rounded-lg px-2.5 py-1 text-xs font-semibold text-white ${
+              isSecondary ? 'focus:border-indigo-500' : 'focus:border-teal-500'
+            }`}
           />
         </div>
 
@@ -394,7 +479,13 @@ export const SecretChatModal: React.FC<SecretChatModalProps> = ({
                   className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
                 >
                   <div className="flex items-center gap-2 mb-0.5 px-1">
-                    <span className="text-[11px] font-bold text-teal-300">{msg.sender}</span>
+                    <span
+                      className={`text-[11px] font-bold ${
+                        isSecondary ? 'text-indigo-300' : 'text-teal-300'
+                      }`}
+                    >
+                      {msg.sender}
+                    </span>
                     <span className="text-[10px] text-slate-500">{formatTime(msg.createdAt)}</span>
                   </div>
                   <div className="flex items-center gap-1.5 max-w-[88%]">
@@ -412,7 +503,9 @@ export const SecretChatModal: React.FC<SecretChatModalProps> = ({
                     <div
                       className={`rounded-2xl px-3.5 py-2 text-sm leading-snug break-words ${
                         isMine
-                          ? 'bg-teal-600 text-white rounded-br-sm'
+                          ? isSecondary
+                            ? 'bg-indigo-600 text-white rounded-br-sm'
+                            : 'bg-teal-600 text-white rounded-br-sm'
                           : 'bg-slate-800 text-slate-100 border border-slate-700 rounded-bl-sm'
                       }`}
                     >
@@ -448,13 +541,19 @@ export const SecretChatModal: React.FC<SecretChatModalProps> = ({
             value={draft}
             onChange={(e) => setDraft(e.target.value)}
             placeholder="Type a message..."
-            className="flex-1 bg-slate-800 border border-slate-700 focus:border-teal-500 focus:outline-none rounded-xl px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500"
+            className={`flex-1 bg-slate-800 border border-slate-700 focus:outline-none rounded-xl px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 ${
+              isSecondary ? 'focus:border-indigo-500' : 'focus:border-teal-500'
+            }`}
           />
           <button
             type="submit"
             disabled={sending || !draft.trim()}
             aria-label="Send message"
-            className="px-4 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-500 disabled:opacity-40 text-white font-bold text-sm flex items-center gap-1.5 transition"
+            className={`px-4 py-2.5 rounded-xl disabled:opacity-40 text-white font-bold text-sm flex items-center gap-1.5 transition ${
+              isSecondary
+                ? 'bg-indigo-600 hover:bg-indigo-500'
+                : 'bg-teal-600 hover:bg-teal-500'
+            }`}
           >
             <Send className="w-4 h-4" />
             <span>Send</span>

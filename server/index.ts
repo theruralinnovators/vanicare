@@ -218,10 +218,10 @@ app.post('/api/mappings/:id/upvote', (req, res) => {
   res.json({ mapping });
 });
 
-app.delete('/api/mappings/:id', (req, res) => {
+function handleDeleteMappingRequest(req: express.Request, res: express.Response) {
   const body = (req.body || {}) as { password?: string };
   const providedPassword =
-    typeof body.password === 'string'
+    typeof body.password === 'string' && body.password
       ? body.password
       : String(req.headers['x-delete-password'] || '');
 
@@ -246,7 +246,10 @@ app.delete('/api/mappings/:id', (req, res) => {
     deletedId: req.params.id,
     dictionaryContext: target ? getDictionaryContextForDialect(target.dialectId, dataset) : [],
   });
-});
+}
+
+app.delete('/api/mappings/:id', handleDeleteMappingRequest);
+app.post('/api/mappings/:id/delete', handleDeleteMappingRequest);
 
 app.post('/api/transcribe', async (req, res) => {
   const {
@@ -433,76 +436,102 @@ interface SecretChatMessage {
   createdAt: string;
 }
 
+type ChatRoomId = 'primary' | 'secondary';
+
 const SECRET_CHAT_PASSCODE = process.env.SECRET_CHAT_PASSCODE?.trim() || 'THEWHITELOTUS';
 const SECRET_CHAT_ADMIN_PASSCODE =
   process.env.SECRET_CHAT_ADMIN_PASSCODE?.trim() || 'FORTHESURVIVALOFELORA';
+const SECRET_CHAT_ROOM2_PASSCODE =
+  process.env.SECRET_CHAT_ROOM2_PASSCODE?.trim() || 'INSTABAN';
 
-function isValidChatPasscode(passcode: string): boolean {
+function normalizeRoom(raw: unknown): ChatRoomId {
+  return raw === 'secondary' ? 'secondary' : 'primary';
+}
+
+function isValidChatPasscode(room: ChatRoomId, passcode: string): boolean {
+  if (room === 'secondary') {
+    return passcode === SECRET_CHAT_ROOM2_PASSCODE;
+  }
   return passcode === SECRET_CHAT_PASSCODE || passcode === SECRET_CHAT_ADMIN_PASSCODE;
 }
 
-function isAdminChatPasscode(passcode: string): boolean {
-  return passcode === SECRET_CHAT_ADMIN_PASSCODE;
+function isAdminChatPasscode(room: ChatRoomId, passcode: string): boolean {
+  return room === 'primary' && passcode === SECRET_CHAT_ADMIN_PASSCODE;
 }
+
 const CHAT_DIR = process.env.VERCEL
   ? path.join(os.tmpdir(), 'vanicare-data')
   : path.resolve(process.cwd(), 'data');
-const CHAT_FILE = path.join(CHAT_DIR, 'secret-chat.json');
-let secretChatMemory: SecretChatMessage[] | null = null;
 
-function loadSecretChat(): SecretChatMessage[] {
-  if (secretChatMemory) return secretChatMemory;
+const CHAT_FILES: Record<ChatRoomId, string> = {
+  primary: path.join(CHAT_DIR, 'secret-chat.json'),
+  secondary: path.join(CHAT_DIR, 'secret-chat-room2.json'),
+};
+
+const secretChatMemory: Record<ChatRoomId, SecretChatMessage[] | null> = {
+  primary: null,
+  secondary: null,
+};
+
+function loadSecretChat(room: ChatRoomId): SecretChatMessage[] {
+  const mem = secretChatMemory[room];
+  if (mem) return mem;
   try {
-    if (fs.existsSync(CHAT_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(CHAT_FILE, 'utf-8')) as SecretChatMessage[];
+    const file = CHAT_FILES[room];
+    if (fs.existsSync(file)) {
+      const parsed = JSON.parse(fs.readFileSync(file, 'utf-8')) as SecretChatMessage[];
       if (Array.isArray(parsed)) {
-        secretChatMemory = parsed.slice(-100);
-        return secretChatMemory;
+        secretChatMemory[room] = parsed.slice(-100);
+        return secretChatMemory[room]!;
       }
     }
   } catch {
     // ignore read failures
   }
-  secretChatMemory = [];
-  return secretChatMemory;
+  secretChatMemory[room] = [];
+  return secretChatMemory[room]!;
 }
 
-function saveSecretChat(messages: SecretChatMessage[]): void {
-  secretChatMemory = messages.slice(-100);
+function saveSecretChat(room: ChatRoomId, messages: SecretChatMessage[]): void {
+  secretChatMemory[room] = messages.slice(-100);
   try {
     if (!fs.existsSync(CHAT_DIR)) fs.mkdirSync(CHAT_DIR, { recursive: true });
-    fs.writeFileSync(CHAT_FILE, JSON.stringify(secretChatMemory, null, 2), 'utf-8');
+    fs.writeFileSync(CHAT_FILES[room], JSON.stringify(secretChatMemory[room], null, 2), 'utf-8');
   } catch {
     // ignore read-only disk errors
   }
 }
 
 app.post('/api/secret-chat/verify', (req, res) => {
-  const { passcode } = (req.body || {}) as { passcode?: string };
+  const { passcode, room: rawRoom } = (req.body || {}) as { passcode?: string; room?: string };
+  const room = normalizeRoom(rawRoom);
   const clean = passcode?.trim() || '';
-  if (!isValidChatPasscode(clean)) {
+  if (!isValidChatPasscode(room, clean)) {
     res.status(403).json({ error: 'Incorrect password.' });
     return;
   }
-  res.json({ ok: true, role: isAdminChatPasscode(clean) ? 'admin' : 'user' });
+  res.json({ ok: true, room, role: isAdminChatPasscode(room, clean) ? 'admin' : 'user' });
 });
 
 app.get('/api/secret-chat', (req, res) => {
+  const room = normalizeRoom(req.headers['x-secret-room'] || req.query.room);
   const passcode = String(req.headers['x-secret-passcode'] || req.query.passcode || '').trim();
-  if (!isValidChatPasscode(passcode)) {
+  if (!isValidChatPasscode(room, passcode)) {
     res.status(403).json({ error: 'Unauthorized' });
     return;
   }
-  res.json({ messages: loadSecretChat() });
+  res.json({ messages: loadSecretChat(room) });
 });
 
 app.post('/api/secret-chat', (req, res) => {
-  const { passcode, sender, text } = (req.body || {}) as {
+  const { passcode, sender, text, room: rawRoom } = (req.body || {}) as {
     passcode?: string;
     sender?: string;
     text?: string;
+    room?: string;
   };
-  if (!isValidChatPasscode(passcode?.trim() || '')) {
+  const room = normalizeRoom(rawRoom || req.headers['x-secret-room']);
+  if (!isValidChatPasscode(room, passcode?.trim() || '')) {
     res.status(403).json({ error: 'Unauthorized' });
     return;
   }
@@ -510,7 +539,7 @@ app.post('/api/secret-chat', (req, res) => {
     res.status(400).json({ error: 'Message text is required.' });
     return;
   }
-  const messages = loadSecretChat();
+  const messages = loadSecretChat(room);
   const nextMsg: SecretChatMessage = {
     id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     sender: (sender?.trim() || 'Guest').slice(0, 32),
@@ -518,39 +547,75 @@ app.post('/api/secret-chat', (req, res) => {
     createdAt: new Date().toISOString(),
   };
   const updated = [...messages, nextMsg].slice(-100);
-  saveSecretChat(updated);
+  saveSecretChat(room, updated);
   res.status(201).json({ message: nextMsg, messages: updated });
 });
 
 app.delete('/api/secret-chat/:id', (req, res) => {
+  const room = normalizeRoom(req.headers['x-secret-room'] || req.query.room);
   const passcode = String(
     req.headers['x-secret-passcode'] || (req.body as { passcode?: string } | undefined)?.passcode || ''
   ).trim();
-  if (!isAdminChatPasscode(passcode)) {
+  if (!isAdminChatPasscode(room, passcode)) {
     res.status(403).json({ error: 'Admin password required to delete messages.' });
     return;
   }
-  const messages = loadSecretChat();
+  const messages = loadSecretChat(room);
   const updated = messages.filter((m) => m.id !== req.params.id);
-  saveSecretChat(updated);
+  saveSecretChat(room, updated);
   res.json({ ok: true, deletedId: req.params.id, messages: updated });
 });
 
+app.post('/api/secret-chat/delete', (req, res) => {
+  const { passcode, id, room: rawRoom } = (req.body || {}) as {
+    passcode?: string;
+    id?: string;
+    room?: string;
+  };
+  const room = normalizeRoom(rawRoom || req.headers['x-secret-room']);
+  const effectivePass = String(passcode || req.headers['x-secret-passcode'] || '').trim();
+  if (!isAdminChatPasscode(room, effectivePass)) {
+    res.status(403).json({ error: 'Admin password required to delete messages.' });
+    return;
+  }
+  if (!id?.trim()) {
+    res.status(400).json({ error: 'Message id is required.' });
+    return;
+  }
+  const messages = loadSecretChat(room);
+  const updated = messages.filter((m) => m.id !== id.trim());
+  saveSecretChat(room, updated);
+  res.json({ ok: true, deletedId: id.trim(), messages: updated });
+});
+
 app.delete('/api/secret-chat', (req, res) => {
+  const room = normalizeRoom(req.headers['x-secret-room'] || req.query.room);
   const passcode = String(
     req.headers['x-secret-passcode'] || (req.body as { passcode?: string } | undefined)?.passcode || ''
   ).trim();
-  if (!isAdminChatPasscode(passcode)) {
+  if (!isAdminChatPasscode(room, passcode)) {
     res.status(403).json({ error: 'Admin password required to clear messages.' });
     return;
   }
-  saveSecretChat([]);
+  saveSecretChat(room, []);
+  res.json({ ok: true, messages: [] });
+});
+
+app.post('/api/secret-chat/clear', (req, res) => {
+  const { passcode, room: rawRoom } = (req.body || {}) as { passcode?: string; room?: string };
+  const room = normalizeRoom(rawRoom || req.headers['x-secret-room']);
+  const effectivePass = String(passcode || req.headers['x-secret-passcode'] || '').trim();
+  if (!isAdminChatPasscode(room, effectivePass)) {
+    res.status(403).json({ error: 'Admin password required to clear messages.' });
+    return;
+  }
+  saveSecretChat(room, []);
   res.json({ ok: true, messages: [] });
 });
 
 app.get('/api/secret-chat/keys', (req, res) => {
   const passcode = String(req.headers['x-secret-passcode'] || '').trim();
-  if (!isAdminChatPasscode(passcode)) {
+  if (!isAdminChatPasscode('primary', passcode)) {
     res.status(403).json({ error: 'Admin password required.' });
     return;
   }
@@ -565,7 +630,7 @@ app.post('/api/config/clear', (req, res) => {
   const headerPass = String(req.headers['x-secret-passcode'] || '').trim();
   const effectivePass = (passcode || headerPass).trim();
 
-  if (!isAdminChatPasscode(effectivePass)) {
+  if (!isAdminChatPasscode('primary', effectivePass)) {
     res.status(403).json({ error: 'Admin password required to remove API keys.' });
     return;
   }

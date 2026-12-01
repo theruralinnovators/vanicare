@@ -242,9 +242,12 @@ export async function deleteMappingWithPassword(
   password: string
 ): Promise<{ ok: boolean; error?: string }> {
   try {
-    const res = await fetch(`/api/mappings/${encodeURIComponent(mappingId)}`, {
-      method: 'DELETE',
-      headers: { 'Content-Type': 'application/json' },
+    const res = await fetch(`/api/mappings/${encodeURIComponent(mappingId)}/delete`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-delete-password': password,
+      },
       body: JSON.stringify({ password }),
     });
     const data = (await res.json().catch(() => ({}))) as { error?: string; ok?: boolean };
