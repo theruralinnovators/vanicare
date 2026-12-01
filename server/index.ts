@@ -417,6 +417,16 @@ interface SecretChatMessage {
 }
 
 const SECRET_CHAT_PASSCODE = process.env.SECRET_CHAT_PASSCODE?.trim() || 'THEWHITELOTUS';
+const SECRET_CHAT_ADMIN_PASSCODE =
+  process.env.SECRET_CHAT_ADMIN_PASSCODE?.trim() || 'FORTHESURVIVALOFELORA';
+
+function isValidChatPasscode(passcode: string): boolean {
+  return passcode === SECRET_CHAT_PASSCODE || passcode === SECRET_CHAT_ADMIN_PASSCODE;
+}
+
+function isAdminChatPasscode(passcode: string): boolean {
+  return passcode === SECRET_CHAT_ADMIN_PASSCODE;
+}
 const CHAT_DIR = process.env.VERCEL
   ? path.join(os.tmpdir(), 'vanicare-data')
   : path.resolve(process.cwd(), 'data');
@@ -452,16 +462,17 @@ function saveSecretChat(messages: SecretChatMessage[]): void {
 
 app.post('/api/secret-chat/verify', (req, res) => {
   const { passcode } = (req.body || {}) as { passcode?: string };
-  if (passcode?.trim() !== SECRET_CHAT_PASSCODE) {
+  const clean = passcode?.trim() || '';
+  if (!isValidChatPasscode(clean)) {
     res.status(403).json({ error: 'Incorrect password.' });
     return;
   }
-  res.json({ ok: true });
+  res.json({ ok: true, role: isAdminChatPasscode(clean) ? 'admin' : 'user' });
 });
 
 app.get('/api/secret-chat', (req, res) => {
   const passcode = String(req.headers['x-secret-passcode'] || req.query.passcode || '').trim();
-  if (passcode !== SECRET_CHAT_PASSCODE) {
+  if (!isValidChatPasscode(passcode)) {
     res.status(403).json({ error: 'Unauthorized' });
     return;
   }
@@ -474,7 +485,7 @@ app.post('/api/secret-chat', (req, res) => {
     sender?: string;
     text?: string;
   };
-  if (passcode?.trim() !== SECRET_CHAT_PASSCODE) {
+  if (!isValidChatPasscode(passcode?.trim() || '')) {
     res.status(403).json({ error: 'Unauthorized' });
     return;
   }
@@ -492,6 +503,32 @@ app.post('/api/secret-chat', (req, res) => {
   const updated = [...messages, nextMsg].slice(-100);
   saveSecretChat(updated);
   res.status(201).json({ message: nextMsg, messages: updated });
+});
+
+app.delete('/api/secret-chat/:id', (req, res) => {
+  const passcode = String(
+    req.headers['x-secret-passcode'] || (req.body as { passcode?: string } | undefined)?.passcode || ''
+  ).trim();
+  if (!isAdminChatPasscode(passcode)) {
+    res.status(403).json({ error: 'Admin password required to delete messages.' });
+    return;
+  }
+  const messages = loadSecretChat();
+  const updated = messages.filter((m) => m.id !== req.params.id);
+  saveSecretChat(updated);
+  res.json({ ok: true, deletedId: req.params.id, messages: updated });
+});
+
+app.delete('/api/secret-chat', (req, res) => {
+  const passcode = String(
+    req.headers['x-secret-passcode'] || (req.body as { passcode?: string } | undefined)?.passcode || ''
+  ).trim();
+  if (!isAdminChatPasscode(passcode)) {
+    res.status(403).json({ error: 'Admin password required to clear messages.' });
+    return;
+  }
+  saveSecretChat([]);
+  res.json({ ok: true, messages: [] });
 });
 
 // Serve built frontend in local/VM production (Vercel CDN serves dist/ directly)

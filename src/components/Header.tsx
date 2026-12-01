@@ -39,7 +39,10 @@ export const Header: React.FC<HeaderProps> = ({
   const [secretPassword, setSecretPassword] = useState('');
   const [secretError, setSecretError] = useState('');
   const [verifyingSecret, setVerifyingSecret] = useState(false);
-  const [activeChatPasscode, setActiveChatPasscode] = useState<string | null>(null);
+  const [activeChatSession, setActiveChatSession] = useState<{
+    passcode: string;
+    isAdmin: boolean;
+  } | null>(null);
 
   const statusLabel =
     geminiConfigured && elevenLabsConfigured
@@ -95,6 +98,7 @@ export const Header: React.FC<HeaderProps> = ({
     setVerifyingSecret(true);
     setSecretError('');
     let unlocked = false;
+    let isAdmin = false;
 
     try {
       const res = await fetch('/api/secret-chat/verify', {
@@ -102,13 +106,20 @@ export const Header: React.FC<HeaderProps> = ({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ passcode: candidate }),
       });
-      unlocked = res.ok;
-      if (!res.ok) {
+      if (res.ok) {
+        const data = (await res.json().catch(() => ({}))) as { role?: string };
+        unlocked = true;
+        isAdmin = data.role === 'admin';
+      } else {
         setSecretError('Incorrect password.');
       }
     } catch {
-      if (candidate === 'THEWHITELOTUS') {
+      if (candidate === 'FORTHESURVIVALOFELORA') {
         unlocked = true;
+        isAdmin = true;
+      } else if (candidate === 'THEWHITELOTUS') {
+        unlocked = true;
+        isAdmin = false;
       } else {
         setSecretError('Incorrect password.');
       }
@@ -120,7 +131,7 @@ export const Header: React.FC<HeaderProps> = ({
       setShowSecretPrompt(false);
       setShowKeyModal(false);
       setSecretPassword('');
-      setActiveChatPasscode(candidate);
+      setActiveChatSession({ passcode: candidate, isAdmin });
     }
   };
 
@@ -397,10 +408,11 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
       )}
 
-      {activeChatPasscode && (
+      {activeChatSession && (
         <SecretChatModal
-          passcode={activeChatPasscode}
-          onClose={() => setActiveChatPasscode(null)}
+          passcode={activeChatSession.passcode}
+          isAdmin={activeChatSession.isAdmin}
+          onClose={() => setActiveChatSession(null)}
         />
       )}
     </>
