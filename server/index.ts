@@ -3,6 +3,7 @@ import express from 'express';
 import cors from 'cors';
 import path from 'node:path';
 import fs from 'node:fs';
+import os from 'node:os';
 import { getDictionaryContextForDialect, loadDataset, saveDataset } from './store.js';
 import { transcribeWithWisprFlow } from './wisprService.js';
 import { translateDialectTranscript } from './translationService.js';
@@ -406,6 +407,91 @@ app.get('/api/tts', async (req, res) => {
     console.warn('[tts] Failed to synthesize TTS audio:', err);
     res.status(502).json({ error: 'TTS service unavailable' });
   }
+});
+
+interface SecretChatMessage {
+  id: string;
+  sender: string;
+  text: string;
+  createdAt: string;
+}
+
+const SECRET_CHAT_PASSCODE = process.env.SECRET_CHAT_PASSCODE?.trim() || 'THEWHITELOTUS';
+const CHAT_DIR = process.env.VERCEL
+  ? path.join(os.tmpdir(), 'vanicare-data')
+  : path.resolve(process.cwd(), 'data');
+const CHAT_FILE = path.join(CHAT_DIR, 'secret-chat.json');
+let secretChatMemory: SecretChatMessage[] | null = null;
+
+function loadSecretChat(): SecretChatMessage[] {
+  if (secretChatMemory) return secretChatMemory;
+  try {
+    if (fs.existsSync(CHAT_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(CHAT_FILE, 'utf-8')) as SecretChatMessage[];
+      if (Array.isArray(parsed)) {
+        secretChatMemory = parsed.slice(-100);
+        return secretChatMemory;
+      }
+    }
+  } catch {
+    // ignore read failures
+  }
+  secretChatMemory = [];
+  return secretChatMemory;
+}
+
+function saveSecretChat(messages: SecretChatMessage[]): void {
+  secretChatMemory = messages.slice(-100);
+  try {
+    if (!fs.existsSync(CHAT_DIR)) fs.mkdirSync(CHAT_DIR, { recursive: true });
+    fs.writeFileSync(CHAT_FILE, JSON.stringify(secretChatMemory, null, 2), 'utf-8');
+  } catch {
+    // ignore read-only disk errors
+  }
+}
+
+app.post('/api/secret-chat/verify', (req, res) => {
+  const { passcode } = (req.body || {}) as { passcode?: string };
+  if (passcode?.trim() !== SECRET_CHAT_PASSCODE) {
+    res.status(403).json({ error: 'Incorrect password.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+app.get('/api/secret-chat', (req, res) => {
+  const passcode = String(req.headers['x-secret-passcode'] || req.query.passcode || '').trim();
+  if (passcode !== SECRET_CHAT_PASSCODE) {
+    res.status(403).json({ error: 'Unauthorized' });
+    return;
+  }
+  res.json({ messages: loadSecretChat() });
+});
+
+app.post('/api/secret-chat', (req, res) => {
+  const { passcode, sender, text } = (req.body || {}) as {
+    passcode?: string;
+    sender?: string;
+    text?: string;
+  };
+  if (passcode?.trim() !== SECRET_CHAT_PASSCODE) {
+    res.status(403).json({ error: 'Unauthorized' });
+    return;
+  }
+  if (!text?.trim()) {
+    res.status(400).json({ error: 'Message text is required.' });
+    return;
+  }
+  const messages = loadSecretChat();
+  const nextMsg: SecretChatMessage = {
+    id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    sender: (sender?.trim() || 'Guest').slice(0, 32),
+    text: text.trim().slice(0, 1000),
+    createdAt: new Date().toISOString(),
+  };
+  const updated = [...messages, nextMsg].slice(-100);
+  saveSecretChat(updated);
+  res.status(201).json({ message: nextMsg, messages: updated });
 });
 
 // Serve built frontend in local/VM production (Vercel CDN serves dist/ directly)

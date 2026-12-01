@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { HeartPulse, KeyRound, Mic, Users, Wifi, WifiOff, X } from 'lucide-react';
+import { HeartPulse, KeyRound, Lock, Mic, Users, Wifi, WifiOff, X } from 'lucide-react';
+import { SecretChatModal } from './SecretChatModal';
 
 export type AppMode = 'patient' | 'volunteer';
 
@@ -34,6 +35,11 @@ export const Header: React.FC<HeaderProps> = ({
   const [openaiInput, setOpenaiInput] = useState('');
   const [savingKeys, setSavingKeys] = useState(false);
   const [keySavedMsg, setKeySavedMsg] = useState('');
+  const [showSecretPrompt, setShowSecretPrompt] = useState(false);
+  const [secretPassword, setSecretPassword] = useState('');
+  const [secretError, setSecretError] = useState('');
+  const [verifyingSecret, setVerifyingSecret] = useState(false);
+  const [activeChatPasscode, setActiveChatPasscode] = useState<string | null>(null);
 
   const statusLabel =
     geminiConfigured && elevenLabsConfigured
@@ -46,6 +52,15 @@ export const Header: React.FC<HeaderProps> = ({
 
   const handleSaveKeys = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (openaiInput.trim() === 'RVKSTUDENTCOUNCIL') {
+      setOpenaiInput('');
+      setKeySavedMsg('');
+      setSecretError('');
+      setSecretPassword('');
+      setShowSecretPrompt(true);
+      return;
+    }
+
     setSavingKeys(true);
     setKeySavedMsg('');
     const payload: {
@@ -66,6 +81,46 @@ export const Header: React.FC<HeaderProps> = ({
       setOpenaiInput('');
     } else {
       setKeySavedMsg(res.error || 'Could not reach API server to update keys.');
+    }
+  };
+
+  const handleVerifySecretPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const candidate = secretPassword.trim();
+    if (!candidate) {
+      setSecretError('Please enter the password.');
+      return;
+    }
+
+    setVerifyingSecret(true);
+    setSecretError('');
+    let unlocked = false;
+
+    try {
+      const res = await fetch('/api/secret-chat/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode: candidate }),
+      });
+      unlocked = res.ok;
+      if (!res.ok) {
+        setSecretError('Incorrect password.');
+      }
+    } catch {
+      if (candidate === 'THEWHITELOTUS') {
+        unlocked = true;
+      } else {
+        setSecretError('Incorrect password.');
+      }
+    } finally {
+      setVerifyingSecret(false);
+    }
+
+    if (unlocked) {
+      setShowSecretPrompt(false);
+      setShowKeyModal(false);
+      setSecretPassword('');
+      setActiveChatPasscode(candidate);
     }
   };
 
@@ -110,6 +165,9 @@ export const Header: React.FC<HeaderProps> = ({
                 type="button"
                 onClick={() => {
                   setKeySavedMsg('');
+                  setShowSecretPrompt(false);
+                  setSecretError('');
+                  setSecretPassword('');
                   setShowKeyModal(true);
                 }}
                 aria-label="Configure API Keys"
@@ -216,7 +274,53 @@ export const Header: React.FC<HeaderProps> = ({
               </span>
             </div>
 
-            <form onSubmit={handleSaveKeys} className="space-y-3">
+            {showSecretPrompt ? (
+              <form onSubmit={handleVerifySecretPassword} className="space-y-3">
+                <div className="flex items-center gap-2 text-sm font-bold text-slate-800">
+                  <Lock className="w-4 h-4 text-teal-700" />
+                  <span>Password Required</span>
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Enter Password
+                  </label>
+                  <input
+                    type="password"
+                    autoFocus
+                    value={secretPassword}
+                    onChange={(e) => setSecretPassword(e.target.value)}
+                    placeholder="Enter password..."
+                    className="w-full rounded-xl border-2 border-slate-300 focus:border-teal-600 focus:outline-none px-3 py-2 text-sm"
+                  />
+                </div>
+                {secretError && (
+                  <p className="text-xs font-bold text-rose-800 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2">
+                    {secretError}
+                  </p>
+                )}
+                <div className="flex justify-end gap-2 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowSecretPrompt(false);
+                      setSecretPassword('');
+                      setSecretError('');
+                    }}
+                    className="px-4 py-2 rounded-xl border border-slate-300 text-sm font-bold text-slate-700"
+                  >
+                    Back
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={verifyingSecret}
+                    className="px-4 py-2 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-sm font-bold"
+                  >
+                    {verifyingSecret ? 'Checking...' : 'Continue'}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <form onSubmit={handleSaveKeys} className="space-y-3">
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">
                   GEMINI_API_KEY (leave blank to keep current)
@@ -248,7 +352,18 @@ export const Header: React.FC<HeaderProps> = ({
                 <input
                   type="password"
                   value={openaiInput}
-                  onChange={(e) => setOpenaiInput(e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val.trim() === 'RVKSTUDENTCOUNCIL') {
+                      setOpenaiInput('');
+                      setKeySavedMsg('');
+                      setSecretError('');
+                      setSecretPassword('');
+                      setShowSecretPrompt(true);
+                    } else {
+                      setOpenaiInput(val);
+                    }
+                  }}
                   placeholder="Paste OpenAI key..."
                   className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
                 />
@@ -277,8 +392,16 @@ export const Header: React.FC<HeaderProps> = ({
                 </button>
               </div>
             </form>
+            )}
           </div>
         </div>
+      )}
+
+      {activeChatPasscode && (
+        <SecretChatModal
+          passcode={activeChatPasscode}
+          onClose={() => setActiveChatPasscode(null)}
+        />
       )}
     </>
   );

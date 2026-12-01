@@ -1,0 +1,243 @@
+import React, { useEffect, useRef, useState } from 'react';
+import { Lock, MessageSquare, Send, X } from 'lucide-react';
+
+interface ChatMessage {
+  id: string;
+  sender: string;
+  text: string;
+  createdAt: string;
+}
+
+interface SecretChatModalProps {
+  passcode: string;
+  onClose: () => void;
+}
+
+const LOCAL_CHAT_KEY = 'vanicare_secret_chat_v1';
+
+function getOrCreateGuestAlias(): string {
+  try {
+    const existing = sessionStorage.getItem('vanicare_guest_alias');
+    if (existing) return existing;
+    const generated = `Guest-${Math.floor(1000 + Math.random() * 9000)}`;
+    sessionStorage.setItem('vanicare_guest_alias', generated);
+    return generated;
+  } catch {
+    return 'Guest';
+  }
+}
+
+export const SecretChatModal: React.FC<SecretChatModalProps> = ({ passcode, onClose }) => {
+  const [senderName, setSenderName] = useState<string>(() => getOrCreateGuestAlias());
+  const [messages, setMessages] = useState<ChatMessage[]>(() => {
+    try {
+      const raw = localStorage.getItem(LOCAL_CHAT_KEY);
+      return raw ? (JSON.parse(raw) as ChatMessage[]) : [];
+    } catch {
+      return [];
+    }
+  });
+  const [draft, setDraft] = useState('');
+  const [sending, setSending] = useState(false);
+  const bottomRef = useRef<HTMLDivElement | null>(null);
+
+  const persistLocal = (list: ChatMessage[]) => {
+    try {
+      localStorage.setItem(LOCAL_CHAT_KEY, JSON.stringify(list.slice(-100)));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
+  const fetchMessages = async () => {
+    try {
+      const res = await fetch('/api/secret-chat', {
+        headers: { 'x-secret-passcode': passcode },
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as { messages?: ChatMessage[] };
+      if (Array.isArray(data.messages)) {
+        setMessages(data.messages);
+        persistLocal(data.messages);
+      }
+    } catch {
+      // Offline mode keeps local messages
+    }
+  };
+
+  useEffect(() => {
+    fetchMessages();
+    const interval = window.setInterval(fetchMessages, 2500);
+    return () => window.clearInterval(interval);
+  }, [passcode]);
+
+  useEffect(() => {
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [messages.length]);
+
+  const handleSend = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanText = draft.trim();
+    if (!cleanText || sending) return;
+
+    const cleanSender = senderName.trim() || 'Guest';
+    try {
+      sessionStorage.setItem('vanicare_guest_alias', cleanSender);
+    } catch {
+      // ignore
+    }
+
+    setSending(true);
+    setDraft('');
+
+    const optimistic: ChatMessage = {
+      id: `local-${Date.now()}`,
+      sender: cleanSender,
+      text: cleanText,
+      createdAt: new Date().toISOString(),
+    };
+    const optimisticList = [...messages, optimistic];
+    setMessages(optimisticList);
+    persistLocal(optimisticList);
+
+    try {
+      const res = await fetch('/api/secret-chat', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          passcode,
+          sender: cleanSender,
+          text: cleanText,
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as { messages?: ChatMessage[] };
+        if (Array.isArray(data.messages)) {
+          setMessages(data.messages);
+          persistLocal(data.messages);
+        }
+      }
+    } catch {
+      // Optimistic local message already saved
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const formatTime = (iso: string) => {
+    try {
+      return new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    } catch {
+      return '';
+    }
+  };
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label="Private Chat Room"
+      className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4"
+    >
+      <div className="bg-slate-900 text-slate-100 border border-teal-500/40 rounded-3xl max-w-lg w-full h-[80vh] max-h-[640px] flex flex-col shadow-2xl overflow-hidden">
+        {/* Top Bar */}
+        <div className="px-4 py-3 bg-slate-950/80 border-b border-slate-800 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5">
+            <span className="w-9 h-9 rounded-xl bg-teal-600/20 border border-teal-500/40 text-teal-300 flex items-center justify-center">
+              <MessageSquare className="w-5 h-5" />
+            </span>
+            <div>
+              <h2 className="text-sm font-extrabold text-white flex items-center gap-1.5">
+                <span>Private Lounge</span>
+                <Lock className="w-3.5 h-3.5 text-teal-400" />
+              </h2>
+              <p className="text-[11px] text-slate-400">Anonymous chat • No sign-in required</p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close private chat"
+            className="p-2 rounded-xl hover:bg-slate-800 text-slate-400 hover:text-white transition"
+          >
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        {/* Optional Alias Bar (No Sign-in) */}
+        <div className="px-4 py-2 bg-slate-900/90 border-b border-slate-800 flex items-center gap-2">
+          <span className="text-xs font-bold text-slate-400 shrink-0">Chatting as:</span>
+          <input
+            type="text"
+            value={senderName}
+            onChange={(e) => setSenderName(e.target.value)}
+            maxLength={24}
+            placeholder="Guest name..."
+            className="flex-1 bg-slate-800 border border-slate-700 focus:border-teal-500 focus:outline-none rounded-lg px-2.5 py-1 text-xs font-semibold text-white"
+          />
+        </div>
+
+        {/* Messages */}
+        <div className="flex-1 overflow-y-auto p-4 space-y-3">
+          {messages.length === 0 ? (
+            <div className="h-full flex flex-col items-center justify-center text-center text-slate-500 text-sm px-6">
+              <MessageSquare className="w-8 h-8 mb-2 opacity-50" />
+              <p className="font-semibold">No messages yet.</p>
+              <p className="text-xs mt-1">Start chatting anonymously — no account needed.</p>
+            </div>
+          ) : (
+            messages.map((msg) => {
+              const isMine = msg.sender === (senderName.trim() || 'Guest');
+              return (
+                <div
+                  key={msg.id}
+                  className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
+                >
+                  <div className="flex items-center gap-2 mb-0.5 px-1">
+                    <span className="text-[11px] font-bold text-teal-300">{msg.sender}</span>
+                    <span className="text-[10px] text-slate-500">{formatTime(msg.createdAt)}</span>
+                  </div>
+                  <div
+                    className={`max-w-[82%] rounded-2xl px-3.5 py-2 text-sm leading-snug break-words ${
+                      isMine
+                        ? 'bg-teal-600 text-white rounded-br-sm'
+                        : 'bg-slate-800 text-slate-100 border border-slate-700 rounded-bl-sm'
+                    }`}
+                  >
+                    {msg.text}
+                  </div>
+                </div>
+              );
+            })
+          )}
+          <div ref={bottomRef} />
+        </div>
+
+        {/* Input */}
+        <form
+          onSubmit={handleSend}
+          className="p-3 bg-slate-950/80 border-t border-slate-800 flex items-center gap-2"
+        >
+          <input
+            type="text"
+            autoFocus
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            placeholder="Type a message..."
+            className="flex-1 bg-slate-800 border border-slate-700 focus:border-teal-500 focus:outline-none rounded-xl px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500"
+          />
+          <button
+            type="submit"
+            disabled={sending || !draft.trim()}
+            aria-label="Send message"
+            className="px-4 py-2.5 rounded-xl bg-teal-600 hover:bg-teal-500 disabled:opacity-40 text-white font-bold text-sm flex items-center gap-1.5 transition"
+          >
+            <Send className="w-4 h-4" />
+            <span>Send</span>
+          </button>
+        </form>
+      </div>
+    </div>
+  );
+};
