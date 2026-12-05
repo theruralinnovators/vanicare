@@ -12,6 +12,19 @@ import {
   translateDoctorReplyWithGemini,
 } from './geminiService.js';
 import { synthesizeSpeechAudio } from './ttsService.js';
+import {
+  buildPublicSocialSnapshot,
+  hashSocialPassword,
+  loadSocialStore,
+  makeThreadKey,
+  sanitizeUsername,
+  saveSocialStore,
+  SocialNotification,
+  SocialPost,
+  SocialStory,
+  SocialUserRecord,
+  toPublicUser,
+} from './socialService.js';
 import type {
   DialectProfile,
   DialectTermMapping,
@@ -648,117 +661,7 @@ app.post('/api/config/clear', (req, res) => {
   });
 });
 
-// ================= ISOLATED SOCIAL FEED (UNLOCKED VIA RVKCHAT + INSTABAN) =================
-interface SocialComment {
-  id: string;
-  author: string;
-  text: string;
-  createdAt: string;
-}
-
-interface SocialPost {
-  id: string;
-  author: string;
-  location?: string;
-  caption: string;
-  imageDataUrl?: string;
-  gradient?: string;
-  likedBy: string[];
-  comments: SocialComment[];
-  createdAt: string;
-}
-
-interface SocialStory {
-  id: string;
-  author: string;
-  text: string;
-  imageDataUrl?: string;
-  gradient: string;
-  createdAt: string;
-}
-
-interface SocialStore {
-  posts: SocialPost[];
-  stories: SocialStory[];
-}
-
-const SOCIAL_FILE = path.join(CHAT_DIR, 'social-feed.json');
-let socialMemory: SocialStore | null = null;
-
-function createSeedSocialStore(): SocialStore {
-  const now = Date.now();
-  return {
-    stories: [
-      {
-        id: 'story-welcome-1',
-        author: 'campus_vibes',
-        text: 'Welcome to the hidden feed! Drop a photo or story without signing in.',
-        gradient: 'from-amber-500 via-pink-500 to-purple-600',
-        createdAt: new Date(now - 3600_000).toISOString(),
-      },
-      {
-        id: 'story-welcome-2',
-        author: 'night_owl',
-        text: 'Late night hackathon sprint energy.',
-        gradient: 'from-teal-500 via-cyan-500 to-indigo-600',
-        createdAt: new Date(now - 1800_000).toISOString(),
-      },
-    ],
-    posts: [
-      {
-        id: 'post-welcome-1',
-        author: 'campus_vibes',
-        location: 'Hackathon Desk',
-        caption: 'Unlocked the hidden social feed! Double-tap to like, leave comments, or tap + to share your own photo or gradient card.',
-        gradient: 'from-rose-500 via-fuchsia-600 to-indigo-700',
-        likedBy: ['night_owl', 'pixel_dev'],
-        comments: [
-          {
-            id: 'cmt-1',
-            author: 'night_owl',
-            text: 'Clean feed + zero sign-in works great!',
-            createdAt: new Date(now - 1500_000).toISOString(),
-          },
-        ],
-        createdAt: new Date(now - 3200_000).toISOString(),
-      },
-    ],
-  };
-}
-
-function loadSocialStore(): SocialStore {
-  if (socialMemory) return socialMemory;
-  try {
-    if (fs.existsSync(SOCIAL_FILE)) {
-      const parsed = JSON.parse(fs.readFileSync(SOCIAL_FILE, 'utf-8')) as Partial<SocialStore>;
-      if (Array.isArray(parsed.posts) && Array.isArray(parsed.stories)) {
-        socialMemory = {
-          posts: parsed.posts.slice(0, 60),
-          stories: parsed.stories.slice(0, 30),
-        };
-        return socialMemory;
-      }
-    }
-  } catch {
-    // fall back to seed
-  }
-  socialMemory = createSeedSocialStore();
-  return socialMemory;
-}
-
-function saveSocialStore(store: SocialStore): void {
-  socialMemory = {
-    posts: store.posts.slice(0, 60),
-    stories: store.stories.slice(0, 30),
-  };
-  try {
-    if (!fs.existsSync(CHAT_DIR)) fs.mkdirSync(CHAT_DIR, { recursive: true });
-    fs.writeFileSync(SOCIAL_FILE, JSON.stringify(socialMemory, null, 2), 'utf-8');
-  } catch {
-    // ignore read-only disk errors
-  }
-}
-
+// ================= ISOLATED INSTAGRAM-STYLE SOCIAL APP (UNLOCKED VIA RVKCHAT + INSTABAN) =================
 function verifySocialPasscode(req: express.Request): boolean {
   const bodyPass = (req.body as { passcode?: string } | undefined)?.passcode;
   const headerPass = req.headers['x-secret-passcode'];
@@ -766,12 +669,195 @@ function verifySocialPasscode(req: express.Request): boolean {
   return pass === SECRET_CHAT_ROOM2_PASSCODE;
 }
 
+const AVATAR_GRADIENTS = [
+  'from-amber-500 via-pink-500 to-purple-600',
+  'from-teal-500 via-cyan-500 to-indigo-600',
+  'from-rose-500 via-orange-500 to-amber-500',
+  'from-fuchsia-600 via-purple-600 to-indigo-700',
+];
+
+function pushSocialNotification(
+  store: ReturnType<typeof loadSocialStore>,
+  input: Omit<SocialNotification, 'id' | 'read' | 'createdAt'>
+) {
+  if (!input.recipient || input.recipient === input.actor) return;
+  store.notifications.unshift({
+    id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    recipient: input.recipient,
+    actor: input.actor,
+    type: input.type,
+    text: input.text,
+    postId: input.postId,
+    read: false,
+    createdAt: new Date().toISOString(),
+  });
+  store.notifications = store.notifications.slice(0, 120);
+}
+
+app.post('/api/social/auth/register', (req, res) => {
+  if (!verifySocialPasscode(req)) {
+    res.status(403).json({ error: 'Unauthorized' });
+    return;
+  }
+  const { username, fullName, password, bio } = (req.body || {}) as {
+    username?: string;
+    fullName?: string;
+    password?: string;
+    bio?: string;
+  };
+  const cleanUser = sanitizeUsername(username || '');
+  if (!cleanUser || cleanUser.length < 2) {
+    res.status(400).json({ error: 'Username must be at least 2 characters.' });
+    return;
+  }
+  if (!password || password.length < 3) {
+    res.status(400).json({ error: 'Password must be at least 3 characters.' });
+    return;
+  }
+
+  const store = loadSocialStore();
+  if (store.users.some((u) => u.username === cleanUser)) {
+    res.status(409).json({ error: 'That username is already taken.' });
+    return;
+  }
+
+  const newUser: SocialUserRecord = {
+    username: cleanUser,
+    fullName: (fullName?.trim() || cleanUser).slice(0, 40),
+    bio: (bio?.trim() || 'New on InstaBan').slice(0, 160),
+    avatarGradient: AVATAR_GRADIENTS[store.users.length % AVATAR_GRADIENTS.length],
+    passwordHash: hashSocialPassword(password),
+    followers: [],
+    following: ['campus_vibes'],
+    createdAt: new Date().toISOString(),
+  };
+
+  // Auto-add as follower to campus_vibes if present
+  const starter = store.users.find((u) => u.username === 'campus_vibes');
+  if (starter && !starter.followers.includes(cleanUser)) {
+    starter.followers.push(cleanUser);
+  }
+
+  store.users.push(newUser);
+  saveSocialStore(store);
+
+  res.status(201).json({
+    user: toPublicUser(newUser),
+    ...buildPublicSocialSnapshot(store, cleanUser),
+  });
+});
+
+app.post('/api/social/auth/login', (req, res) => {
+  if (!verifySocialPasscode(req)) {
+    res.status(403).json({ error: 'Unauthorized' });
+    return;
+  }
+  const { username, password } = (req.body || {}) as {
+    username?: string;
+    password?: string;
+  };
+  const cleanUser = sanitizeUsername(username || '');
+  const store = loadSocialStore();
+  const user = store.users.find((u) => u.username === cleanUser);
+
+  if (!user || user.passwordHash !== hashSocialPassword(password || '')) {
+    res.status(401).json({ error: 'Invalid username or password.' });
+    return;
+  }
+
+  res.json({
+    user: toPublicUser(user),
+    ...buildPublicSocialSnapshot(store, cleanUser),
+  });
+});
+
+app.post('/api/social/profile/update', (req, res) => {
+  if (!verifySocialPasscode(req)) {
+    res.status(403).json({ error: 'Unauthorized' });
+    return;
+  }
+  const { username, fullName, bio, avatarUrl } = (req.body || {}) as {
+    username?: string;
+    fullName?: string;
+    bio?: string;
+    avatarUrl?: string;
+  };
+  const cleanUser = sanitizeUsername(username || '');
+  const store = loadSocialStore();
+  const user = store.users.find((u) => u.username === cleanUser);
+  if (!user) {
+    res.status(404).json({ error: 'Account not found.' });
+    return;
+  }
+  if (typeof fullName === 'string' && fullName.trim()) {
+    user.fullName = fullName.trim().slice(0, 40);
+  }
+  if (typeof bio === 'string') {
+    user.bio = bio.trim().slice(0, 160);
+  }
+  if (typeof avatarUrl === 'string') {
+    user.avatarUrl = avatarUrl.trim() || undefined;
+  }
+  saveSocialStore(store);
+  res.json({
+    user: toPublicUser(user),
+    ...buildPublicSocialSnapshot(store, cleanUser),
+  });
+});
+
+app.post('/api/social/follow', (req, res) => {
+  if (!verifySocialPasscode(req)) {
+    res.status(403).json({ error: 'Unauthorized' });
+    return;
+  }
+  const { actor, target } = (req.body || {}) as { actor?: string; target?: string };
+  const cleanActor = sanitizeUsername(actor || '');
+  const cleanTarget = sanitizeUsername(target || '');
+  if (!cleanActor || !cleanTarget || cleanActor === cleanTarget) {
+    res.status(400).json({ error: 'Valid actor and target usernames required.' });
+    return;
+  }
+
+  const store = loadSocialStore();
+  const actorUser = store.users.find((u) => u.username === cleanActor);
+  const targetUser = store.users.find((u) => u.username === cleanTarget);
+  if (!actorUser || !targetUser) {
+    res.status(404).json({ error: 'User not found.' });
+    return;
+  }
+
+  const alreadyFollowing = actorUser.following.includes(cleanTarget);
+  if (alreadyFollowing) {
+    actorUser.following = actorUser.following.filter((u) => u !== cleanTarget);
+    targetUser.followers = targetUser.followers.filter((u) => u !== cleanActor);
+  } else {
+    actorUser.following.push(cleanTarget);
+    if (!targetUser.followers.includes(cleanActor)) {
+      targetUser.followers.push(cleanActor);
+    }
+    pushSocialNotification(store, {
+      recipient: cleanTarget,
+      actor: cleanActor,
+      type: 'follow',
+      text: 'started following you.',
+    });
+  }
+
+  saveSocialStore(store);
+  res.json({
+    following: !alreadyFollowing,
+    ...buildPublicSocialSnapshot(store, cleanActor),
+  });
+});
+
 app.get('/api/social/feed', (req, res) => {
   if (!verifySocialPasscode(req)) {
     res.status(403).json({ error: 'Unauthorized' });
     return;
   }
-  res.json(loadSocialStore());
+  const viewer = String(req.query.viewer || '');
+  const store = loadSocialStore();
+  res.json(buildPublicSocialSnapshot(store, viewer));
 });
 
 app.post('/api/social/posts', (req, res) => {
@@ -790,10 +876,11 @@ app.post('/api/social/posts', (req, res) => {
     res.status(400).json({ error: 'Caption or image is required.' });
     return;
   }
+  const cleanAuthor = sanitizeUsername(author || 'guest') || 'guest';
   const store = loadSocialStore();
   const post: SocialPost = {
     id: `post-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    author: (author?.trim() || 'guest').replace(/^@+/, '').slice(0, 24),
+    author: cleanAuthor,
     location: location?.trim().slice(0, 40) || undefined,
     caption: (caption?.trim() || '').slice(0, 800),
     imageDataUrl: imageDataUrl?.trim() || undefined,
@@ -802,12 +889,9 @@ app.post('/api/social/posts', (req, res) => {
     comments: [],
     createdAt: new Date().toISOString(),
   };
-  const updated: SocialStore = {
-    stories: store.stories,
-    posts: [post, ...store.posts].slice(0, 60),
-  };
-  saveSocialStore(updated);
-  res.status(201).json({ post, ...updated });
+  store.posts = [post, ...store.posts].slice(0, 80);
+  saveSocialStore(store);
+  res.status(201).json({ post, ...buildPublicSocialSnapshot(store, cleanAuthor) });
 });
 
 app.post('/api/social/posts/:id/like', (req, res) => {
@@ -815,10 +899,9 @@ app.post('/api/social/posts/:id/like', (req, res) => {
     res.status(403).json({ error: 'Unauthorized' });
     return;
   }
-  const actor = String((req.body as { actor?: string } | undefined)?.actor || 'guest')
-    .replace(/^@+/, '')
-    .trim()
-    .slice(0, 24);
+  const actor = sanitizeUsername(
+    String((req.body as { actor?: string } | undefined)?.actor || 'guest')
+  );
   const store = loadSocialStore();
   const post = store.posts.find((p) => p.id === req.params.id);
   if (!post) {
@@ -829,9 +912,16 @@ app.post('/api/social/posts/:id/like', (req, res) => {
     post.likedBy = post.likedBy.filter((u) => u !== actor);
   } else {
     post.likedBy.push(actor);
+    pushSocialNotification(store, {
+      recipient: post.author,
+      actor,
+      type: 'like',
+      text: 'liked your post.',
+      postId: post.id,
+    });
   }
   saveSocialStore(store);
-  res.json({ post, ...store });
+  res.json({ post, ...buildPublicSocialSnapshot(store, actor) });
 });
 
 app.post('/api/social/posts/:id/comment', (req, res) => {
@@ -844,6 +934,7 @@ app.post('/api/social/posts/:id/comment', (req, res) => {
     res.status(400).json({ error: 'Comment text is required.' });
     return;
   }
+  const cleanAuthor = sanitizeUsername(author || 'guest') || 'guest';
   const store = loadSocialStore();
   const post = store.posts.find((p) => p.id === req.params.id);
   if (!post) {
@@ -852,12 +943,19 @@ app.post('/api/social/posts/:id/comment', (req, res) => {
   }
   post.comments.push({
     id: `cmt-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-    author: (author?.trim() || 'guest').replace(/^@+/, '').slice(0, 24),
+    author: cleanAuthor,
     text: text.trim().slice(0, 300),
     createdAt: new Date().toISOString(),
   });
+  pushSocialNotification(store, {
+    recipient: post.author,
+    actor: cleanAuthor,
+    type: 'comment',
+    text: `commented: "${text.trim().slice(0, 60)}"`,
+    postId: post.id,
+  });
   saveSocialStore(store);
-  res.status(201).json({ post, ...store });
+  res.status(201).json({ post, ...buildPublicSocialSnapshot(store, cleanAuthor) });
 });
 
 app.post('/api/social/posts/:id/delete', (req, res) => {
@@ -865,13 +963,18 @@ app.post('/api/social/posts/:id/delete', (req, res) => {
     res.status(403).json({ error: 'Unauthorized' });
     return;
   }
+  const actor = sanitizeUsername(
+    String((req.body as { actor?: string } | undefined)?.actor || '')
+  );
   const store = loadSocialStore();
-  const updated: SocialStore = {
-    stories: store.stories,
-    posts: store.posts.filter((p) => p.id !== req.params.id),
-  };
-  saveSocialStore(updated);
-  res.json({ ok: true, deletedId: req.params.id, ...updated });
+  const target = store.posts.find((p) => p.id === req.params.id);
+  if (target && actor && target.author !== actor) {
+    res.status(403).json({ error: 'You can only delete your own posts.' });
+    return;
+  }
+  store.posts = store.posts.filter((p) => p.id !== req.params.id);
+  saveSocialStore(store);
+  res.json({ ok: true, deletedId: req.params.id, ...buildPublicSocialSnapshot(store, actor) });
 });
 
 app.post('/api/social/stories', (req, res) => {
@@ -889,21 +992,73 @@ app.post('/api/social/stories', (req, res) => {
     res.status(400).json({ error: 'Story text or image is required.' });
     return;
   }
+  const cleanAuthor = sanitizeUsername(author || 'guest') || 'guest';
   const store = loadSocialStore();
   const story: SocialStory = {
     id: `story-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
-    author: (author?.trim() || 'guest').replace(/^@+/, '').slice(0, 24),
+    author: cleanAuthor,
     text: (text?.trim() || '').slice(0, 240),
     imageDataUrl: imageDataUrl?.trim() || undefined,
     gradient: gradient?.trim() || 'from-amber-500 via-pink-500 to-purple-600',
     createdAt: new Date().toISOString(),
   };
-  const updated: SocialStore = {
-    posts: store.posts,
-    stories: [story, ...store.stories].slice(0, 30),
+  store.stories = [story, ...store.stories].slice(0, 40);
+  saveSocialStore(store);
+  res.status(201).json({ story, ...buildPublicSocialSnapshot(store, cleanAuthor) });
+});
+
+app.post('/api/social/notifications/read', (req, res) => {
+  if (!verifySocialPasscode(req)) {
+    res.status(403).json({ error: 'Unauthorized' });
+    return;
+  }
+  const username = sanitizeUsername(
+    String((req.body as { username?: string } | undefined)?.username || '')
+  );
+  const store = loadSocialStore();
+  for (const n of store.notifications) {
+    if (n.recipient === username) n.read = true;
+  }
+  saveSocialStore(store);
+  res.json({ ok: true, ...buildPublicSocialSnapshot(store, username) });
+});
+
+app.post('/api/social/dms', (req, res) => {
+  if (!verifySocialPasscode(req)) {
+    res.status(403).json({ error: 'Unauthorized' });
+    return;
+  }
+  const { from, to, text } = (req.body || {}) as {
+    from?: string;
+    to?: string;
+    text?: string;
   };
-  saveSocialStore(updated);
-  res.status(201).json({ story, ...updated });
+  const cleanFrom = sanitizeUsername(from || '');
+  const cleanTo = to === 'all' ? 'all' : sanitizeUsername(to || '');
+  if (!cleanFrom || !cleanTo || !text?.trim()) {
+    res.status(400).json({ error: 'Sender, recipient, and message text are required.' });
+    return;
+  }
+  const store = loadSocialStore();
+  const dm = {
+    id: `dm-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+    threadKey: makeThreadKey(cleanFrom, cleanTo),
+    from: cleanFrom,
+    to: cleanTo,
+    text: text.trim().slice(0, 800),
+    createdAt: new Date().toISOString(),
+  };
+  store.dms = [...store.dms, dm].slice(-150);
+  if (cleanTo !== 'all') {
+    pushSocialNotification(store, {
+      recipient: cleanTo,
+      actor: cleanFrom,
+      type: 'dm',
+      text: `sent you a message: "${dm.text.slice(0, 50)}"`,
+    });
+  }
+  saveSocialStore(store);
+  res.status(201).json({ dm, ...buildPublicSocialSnapshot(store, cleanFrom) });
 });
 
 // Serve built frontend in local/VM production (Vercel CDN serves dist/ directly)

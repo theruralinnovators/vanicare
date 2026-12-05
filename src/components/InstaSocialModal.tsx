@@ -1,16 +1,24 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowLeft,
+  BadgeCheck,
   Bookmark,
   Camera,
+  Check,
   Compass,
+  Grid,
   Heart,
   Home,
   Image as ImageIcon,
+  LogOut,
   MessageCircle,
   PlusSquare,
+  Search,
   Send,
   Sparkles,
   Trash2,
+  User as UserIcon,
+  UserPlus,
   X,
 } from 'lucide-react';
 
@@ -42,9 +50,34 @@ interface SocialStory {
   createdAt: string;
 }
 
-interface DmMessage {
+interface PublicSocialUser {
+  username: string;
+  fullName: string;
+  bio: string;
+  avatarUrl?: string;
+  avatarGradient: string;
+  followers: string[];
+  following: string[];
+  verified?: boolean;
+  createdAt: string;
+}
+
+interface SocialNotification {
   id: string;
-  sender: string;
+  recipient: string;
+  actor: string;
+  type: 'like' | 'comment' | 'follow' | 'dm';
+  text: string;
+  postId?: string;
+  read: boolean;
+  createdAt: string;
+}
+
+interface SocialDmMessage {
+  id: string;
+  threadKey: string;
+  from: string;
+  to: string;
   text: string;
   createdAt: string;
 }
@@ -54,13 +87,10 @@ interface InstaSocialModalProps {
   onClose: () => void;
 }
 
-type SocialTab = 'home' | 'explore' | 'create' | 'dms';
+type MainTab = 'home' | 'explore' | 'create' | 'activity' | 'profile' | 'dms';
 
-const POSTS_KEY = 'vanicare_social_posts_v1';
-const STORIES_KEY = 'vanicare_social_stories_v1';
+const SESSION_USER_KEY = 'vanicare_instaban_current_user';
 const SAVED_KEY = 'vanicare_social_saved_v1';
-const DM_KEY = 'vanicare_secret_chat_room2_v1';
-const HANDLE_KEY = 'vanicare_social_handle';
 
 const GRADIENTS = [
   'from-amber-500 via-rose-500 to-purple-600',
@@ -69,25 +99,12 @@ const GRADIENTS = [
   'from-orange-500 via-amber-500 to-pink-500',
 ];
 
-function getInitialHandle(): string {
-  try {
-    const existing = sessionStorage.getItem(HANDLE_KEY);
-    if (existing) return existing;
-    const created = `user_${Math.floor(1000 + Math.random() * 9000)}`;
-    sessionStorage.setItem(HANDLE_KEY, created);
-    return created;
-  } catch {
-    return 'guest_user';
-  }
-}
-
-async function compressImageFile(file: File): Promise<string> {
+async function compressImageFile(file: File, maxSide = 880): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => {
       const img = new Image();
       img.onload = () => {
-        const maxSide = 880;
         const scale = Math.min(1, maxSide / Math.max(img.width, img.height));
         const w = Math.max(1, Math.round(img.width * scale));
         const h = Math.max(1, Math.round(img.height * scale));
@@ -110,18 +127,9 @@ async function compressImageFile(file: File): Promise<string> {
   });
 }
 
-function getAvatarColor(handle: string): string {
-  const palette = [
-    'from-pink-500 to-amber-500',
-    'from-purple-500 to-indigo-600',
-    'from-teal-500 to-emerald-600',
-    'from-rose-500 to-orange-500',
-  ];
-  let hash = 0;
-  for (let i = 0; i < handle.length; i += 1) {
-    hash = (hash * 31 + handle.charCodeAt(i)) % palette.length;
-  }
-  return palette[Math.abs(hash) % palette.length];
+function makeThreadKey(a: string, b: string): string {
+  if (a === 'all' || b === 'all') return 'group:all';
+  return [a.toLowerCase(), b.toLowerCase()].sort().join('::');
 }
 
 function formatRelativeTime(iso: string): string {
@@ -135,24 +143,28 @@ function formatRelativeTime(iso: string): string {
 }
 
 export const InstaSocialModal: React.FC<InstaSocialModalProps> = ({ passcode, onClose }) => {
-  const [tab, setTab] = useState<SocialTab>('home');
-  const [handle, setHandle] = useState<string>(() => getInitialHandle());
-  const [posts, setPosts] = useState<SocialPost[]>(() => {
+  // Auth state
+  const [currentUsername, setCurrentUsername] = useState<string | null>(() => {
     try {
-      const raw = localStorage.getItem(POSTS_KEY);
-      return raw ? (JSON.parse(raw) as SocialPost[]) : [];
+      return sessionStorage.getItem(SESSION_USER_KEY);
     } catch {
-      return [];
+      return null;
     }
   });
-  const [stories, setStories] = useState<SocialStory[]>(() => {
-    try {
-      const raw = localStorage.getItem(STORIES_KEY);
-      return raw ? (JSON.parse(raw) as SocialStory[]) : [];
-    } catch {
-      return [];
-    }
-  });
+  const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
+  const [authUsername, setAuthUsername] = useState('');
+  const [authFullName, setAuthFullName] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authBio, setAuthBio] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [authBusy, setAuthBusy] = useState(false);
+
+  // Social data state
+  const [users, setUsers] = useState<PublicSocialUser[]>([]);
+  const [posts, setPosts] = useState<SocialPost[]>([]);
+  const [stories, setStories] = useState<SocialStory[]>([]);
+  const [notifications, setNotifications] = useState<SocialNotification[]>([]);
+  const [dms, setDms] = useState<SocialDmMessage[]>([]);
   const [savedIds, setSavedIds] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem(SAVED_KEY);
@@ -162,16 +174,36 @@ export const InstaSocialModal: React.FC<InstaSocialModalProps> = ({ passcode, on
     }
   });
 
-  // UI interactions
+  // Navigation & UI state
+  const [tab, setTab] = useState<MainTab>('home');
+  const [feedFilter, setFeedFilter] = useState<'all' | 'following'>('all');
+  const [viewingProfileUsername, setViewingProfileUsername] = useState<string | null>(null);
+  const [profileSubTab, setProfileSubTab] = useState<'posts' | 'saved'>('posts');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [activeDmTarget, setActiveDmTarget] = useState<string | null>(null); // 'all' or username
+  const [dmDraft, setDmDraft] = useState('');
+
+  // Overlays
   const [expandedComments, setExpandedComments] = useState<Record<string, boolean>>({});
   const [commentDrafts, setCommentDrafts] = useState<Record<string, string>>({});
   const [heartPopId, setHeartPopId] = useState<string | null>(null);
+  const [likesModalPost, setLikesModalPost] = useState<SocialPost | null>(null);
+  const [followListModal, setFollowListModal] = useState<{
+    title: string;
+    usernames: string[];
+  } | null>(null);
   const [activeStory, setActiveStory] = useState<SocialStory | null>(null);
   const [showStoryComposer, setShowStoryComposer] = useState(false);
   const [storyText, setStoryText] = useState('');
   const [storyImage, setStoryImage] = useState<string | undefined>(undefined);
   const [storyGradient, setStoryGradient] = useState(GRADIENTS[0]);
-  const [exploreSavedOnly, setExploreSavedOnly] = useState(false);
+
+  // Edit Profile modal
+  const [showEditProfile, setShowEditProfile] = useState(false);
+  const [editFullName, setEditFullName] = useState('');
+  const [editBio, setEditBio] = useState('');
+  const [editAvatar, setEditAvatar] = useState<string | undefined>(undefined);
+  const [savingProfile, setSavingProfile] = useState(false);
 
   // Create Post form
   const [newCaption, setNewCaption] = useState('');
@@ -180,90 +212,233 @@ export const InstaSocialModal: React.FC<InstaSocialModalProps> = ({ passcode, on
   const [newGradient, setNewGradient] = useState(GRADIENTS[0]);
   const [posting, setPosting] = useState(false);
 
-  // DMs state (isolated secondary room)
-  const [dms, setDms] = useState<DmMessage[]>(() => {
-    try {
-      const raw = localStorage.getItem(DM_KEY);
-      return raw ? (JSON.parse(raw) as DmMessage[]) : [];
-    } catch {
-      return [];
-    }
-  });
-  const [dmDraft, setDmDraft] = useState('');
   const dmBottomRef = useRef<HTMLDivElement | null>(null);
 
-  const cleanHandle = handle.replace(/^@+/, '').trim() || 'guest_user';
-
-  const saveFeedLocal = (nextPosts: SocialPost[], nextStories: SocialStory[]) => {
-    try {
-      localStorage.setItem(POSTS_KEY, JSON.stringify(nextPosts.slice(0, 60)));
-      localStorage.setItem(STORIES_KEY, JSON.stringify(nextStories.slice(0, 30)));
-    } catch {
-      // ignore storage quota errors
-    }
+  const applySnapshot = (data: {
+    users?: PublicSocialUser[];
+    posts?: SocialPost[];
+    stories?: SocialStory[];
+    notifications?: SocialNotification[];
+    dms?: SocialDmMessage[];
+  }) => {
+    if (Array.isArray(data.users)) setUsers(data.users);
+    if (Array.isArray(data.posts)) setPosts(data.posts);
+    if (Array.isArray(data.stories)) setStories(data.stories);
+    if (Array.isArray(data.notifications)) setNotifications(data.notifications);
+    if (Array.isArray(data.dms)) setDms(data.dms);
   };
 
-  const fetchSocialFeed = async () => {
+  const fetchFeed = async (viewer = currentUsername) => {
+    if (!viewer) return;
     try {
-      const res = await fetch('/api/social/feed', {
+      const res = await fetch(`/api/social/feed?viewer=${encodeURIComponent(viewer)}`, {
         headers: { 'x-secret-passcode': passcode },
       });
       if (!res.ok) return;
-      const data = (await res.json()) as { posts?: SocialPost[]; stories?: SocialStory[] };
-      if (Array.isArray(data.posts) && Array.isArray(data.stories)) {
-        setPosts(data.posts);
-        setStories(data.stories);
-        saveFeedLocal(data.posts, data.stories);
-      }
+      const data = await res.json();
+      applySnapshot(data);
     } catch {
-      // Offline fallback uses localStorage
+      // ignore transient network errors
     }
   };
 
-  const fetchDms = async () => {
+  useEffect(() => {
+    if (!currentUsername) return;
+    fetchFeed(currentUsername);
+    const timer = window.setInterval(() => fetchFeed(currentUsername), 3500);
+    return () => window.clearInterval(timer);
+  }, [currentUsername, passcode]);
+
+  useEffect(() => {
+    if (tab === 'dms' && activeDmTarget) {
+      dmBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [dms.length, tab, activeDmTarget]);
+
+  const currentUser = useMemo(
+    () => users.find((u) => u.username === currentUsername) || null,
+    [users, currentUsername]
+  );
+
+  const userMap = useMemo(() => {
+    const map = new Map<string, PublicSocialUser>();
+    for (const u of users) map.set(u.username, u);
+    return map;
+  }, [users]);
+
+  const unreadNotifCount = useMemo(
+    () => notifications.filter((n) => !n.read).length,
+    [notifications]
+  );
+
+  const loginSuccess = (username: string, snapshot: Parameters<typeof applySnapshot>[0]) => {
+    setCurrentUsername(username);
     try {
-      const res = await fetch('/api/secret-chat?room=secondary', {
-        headers: {
-          'x-secret-passcode': passcode,
-          'x-secret-room': 'secondary',
-        },
+      sessionStorage.setItem(SESSION_USER_KEY, username);
+    } catch {
+      // ignore
+    }
+    applySnapshot(snapshot);
+    setTab('home');
+    setViewingProfileUsername(null);
+    setAuthError('');
+    setAuthPassword('');
+  };
+
+  const handleAuthSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (authBusy) return;
+    setAuthBusy(true);
+    setAuthError('');
+
+    const endpoint = authMode === 'signup' ? '/api/social/auth/register' : '/api/social/auth/login';
+    const body =
+      authMode === 'signup'
+        ? {
+            passcode,
+            username: authUsername,
+            fullName: authFullName,
+            password: authPassword,
+            bio: authBio,
+          }
+        : {
+            passcode,
+            username: authUsername,
+            password: authPassword,
+          };
+
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
       });
-      if (!res.ok) return;
-      const data = (await res.json()) as { messages?: DmMessage[] };
-      if (Array.isArray(data.messages)) {
-        setDms(data.messages);
-        try {
-          localStorage.setItem(DM_KEY, JSON.stringify(data.messages.slice(-100)));
-        } catch {
-          // ignore
-        }
+      const data = (await res.json()) as {
+        user?: PublicSocialUser;
+        error?: string;
+      } & Parameters<typeof applySnapshot>[0];
+
+      if (!res.ok || !data.user) {
+        setAuthError(data.error || 'Authentication failed.');
+      } else {
+        loginSuccess(data.user.username, data);
+      }
+    } catch {
+      setAuthError('Unable to reach server.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleDemoLogin = async () => {
+    setAuthBusy(true);
+    setAuthError('');
+    try {
+      const res = await fetch('/api/social/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode, username: 'campus_vibes', password: 'demo' }),
+      });
+      const data = await res.json();
+      if (res.ok && data.user) {
+        loginSuccess(data.user.username, data);
+      } else {
+        setAuthError(data.error || 'Demo sign-in unavailable.');
+      }
+    } catch {
+      setAuthError('Unable to reach server.');
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
+  const handleLogout = () => {
+    setCurrentUsername(null);
+    try {
+      sessionStorage.removeItem(SESSION_USER_KEY);
+    } catch {
+      // ignore
+    }
+    setViewingProfileUsername(null);
+    setActiveDmTarget(null);
+    setTab('home');
+  };
+
+  const handleToggleFollow = async (targetUsername: string) => {
+    if (!currentUsername || targetUsername === currentUsername) return;
+    try {
+      const res = await fetch('/api/social/follow', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          passcode,
+          actor: currentUsername,
+          target: targetUsername,
+        }),
+      });
+      if (res.ok) {
+        applySnapshot(await res.json());
       }
     } catch {
       // ignore
     }
   };
 
-  useEffect(() => {
-    fetchSocialFeed();
-    fetchDms();
-    const timer = window.setInterval(() => {
-      fetchSocialFeed();
-      if (tab === 'dms') fetchDms();
-    }, 3500);
-    return () => window.clearInterval(timer);
-  }, [passcode, tab]);
-
-  useEffect(() => {
-    if (tab === 'dms') {
-      dmBottomRef.current?.scrollIntoView({ behavior: 'smooth' });
+  const handleToggleLike = async (postId: string, onlyLike = false) => {
+    if (!currentUsername) return;
+    const target = posts.find((p) => p.id === postId);
+    if (!target) return;
+    if (onlyLike && target.likedBy.includes(currentUsername)) {
+      setHeartPopId(postId);
+      setTimeout(() => setHeartPopId(null), 650);
+      return;
     }
-  }, [dms.length, tab]);
 
-  const handleUpdateHandle = (val: string) => {
-    const cleaned = val.replace(/\s+/g, '_').replace(/^@+/, '');
-    setHandle(cleaned);
+    if (!target.likedBy.includes(currentUsername)) {
+      setHeartPopId(postId);
+      setTimeout(() => setHeartPopId(null), 650);
+    }
+
     try {
-      sessionStorage.setItem(HANDLE_KEY, cleaned || 'guest_user');
+      const res = await fetch(`/api/social/posts/${encodeURIComponent(postId)}/like`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode, actor: currentUsername }),
+      });
+      if (res.ok) applySnapshot(await res.json());
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleAddComment = async (postId: string) => {
+    if (!currentUsername) return;
+    const text = (commentDrafts[postId] || '').trim();
+    if (!text) return;
+    setCommentDrafts((prev) => ({ ...prev, [postId]: '' }));
+    setExpandedComments((prev) => ({ ...prev, [postId]: true }));
+
+    try {
+      const res = await fetch(`/api/social/posts/${encodeURIComponent(postId)}/comment`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode, author: currentUsername, text }),
+      });
+      if (res.ok) applySnapshot(await res.json());
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleDeletePost = async (postId: string) => {
+    if (!currentUsername) return;
+    try {
+      const res = await fetch(`/api/social/posts/${encodeURIComponent(postId)}/delete`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ passcode, actor: currentUsername }),
+      });
+      if (res.ok) applySnapshot(await res.json());
     } catch {
       // ignore
     }
@@ -281,292 +456,441 @@ export const InstaSocialModal: React.FC<InstaSocialModalProps> = ({ passcode, on
     });
   };
 
-  const handleToggleLike = async (postId: string, onlyLike = false) => {
-    const target = posts.find((p) => p.id === postId);
-    if (!target) return;
-    if (onlyLike && target.likedBy.includes(cleanHandle)) {
-      setHeartPopId(postId);
-      setTimeout(() => setHeartPopId(null), 650);
-      return;
-    }
-
-    if (!target.likedBy.includes(cleanHandle)) {
-      setHeartPopId(postId);
-      setTimeout(() => setHeartPopId(null), 650);
-    }
-
-    const optimistic = posts.map((p) => {
-      if (p.id !== postId) return p;
-      const liked = p.likedBy.includes(cleanHandle);
-      return {
-        ...p,
-        likedBy: liked ? p.likedBy.filter((u) => u !== cleanHandle) : [...p.likedBy, cleanHandle],
-      };
-    });
-    setPosts(optimistic);
-    saveFeedLocal(optimistic, stories);
-
-    try {
-      const res = await fetch(`/api/social/posts/${encodeURIComponent(postId)}/like`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode, actor: cleanHandle }),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as { posts?: SocialPost[]; stories?: SocialStory[] };
-        if (data.posts) {
-          setPosts(data.posts);
-          saveFeedLocal(data.posts, data.stories || stories);
-        }
-      }
-    } catch {
-      // optimistic local like kept
-    }
-  };
-
-  const handleAddComment = async (postId: string) => {
-    const text = (commentDrafts[postId] || '').trim();
-    if (!text) return;
-
-    setCommentDrafts((prev) => ({ ...prev, [postId]: '' }));
-    setExpandedComments((prev) => ({ ...prev, [postId]: true }));
-
-    const newCmt: SocialComment = {
-      id: `cmt-${Date.now()}`,
-      author: cleanHandle,
-      text,
-      createdAt: new Date().toISOString(),
-    };
-    const optimistic = posts.map((p) =>
-      p.id === postId ? { ...p, comments: [...p.comments, newCmt] } : p
-    );
-    setPosts(optimistic);
-    saveFeedLocal(optimistic, stories);
-
-    try {
-      const res = await fetch(`/api/social/posts/${encodeURIComponent(postId)}/comment`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode, author: cleanHandle, text }),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as { posts?: SocialPost[]; stories?: SocialStory[] };
-        if (data.posts) {
-          setPosts(data.posts);
-          saveFeedLocal(data.posts, data.stories || stories);
-        }
-      }
-    } catch {
-      // optimistic comment kept
-    }
-  };
-
-  const handleDeletePost = async (postId: string) => {
-    const next = posts.filter((p) => p.id !== postId);
-    setPosts(next);
-    saveFeedLocal(next, stories);
-
-    try {
-      await fetch(`/api/social/posts/${encodeURIComponent(postId)}/delete`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ passcode }),
-      });
-    } catch {
-      // ignore
-    }
-  };
-
   const handleCreatePost = async (e: React.FormEvent) => {
     e.preventDefault();
-    if ((!newCaption.trim() && !newImage) || posting) return;
+    if (!currentUsername || (!newCaption.trim() && !newImage) || posting) return;
     setPosting(true);
-
-    const tempPost: SocialPost = {
-      id: `post-${Date.now()}`,
-      author: cleanHandle,
-      location: newLocation.trim() || undefined,
-      caption: newCaption.trim(),
-      imageDataUrl: newImage,
-      gradient: newGradient,
-      likedBy: [],
-      comments: [],
-      createdAt: new Date().toISOString(),
-    };
-    const optimistic = [tempPost, ...posts];
-    setPosts(optimistic);
-    saveFeedLocal(optimistic, stories);
-
     try {
       const res = await fetch('/api/social/posts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           passcode,
-          author: cleanHandle,
+          author: currentUsername,
           caption: newCaption.trim(),
           location: newLocation.trim() || undefined,
           imageDataUrl: newImage,
           gradient: newGradient,
         }),
       });
-      if (res.ok) {
-        const data = (await res.json()) as { posts?: SocialPost[]; stories?: SocialStory[] };
-        if (data.posts) {
-          setPosts(data.posts);
-          saveFeedLocal(data.posts, data.stories || stories);
-        }
-      }
-    } catch {
-      // optimistic post kept
-    } finally {
-      setPosting(false);
+      if (res.ok) applySnapshot(await res.json());
       setNewCaption('');
       setNewLocation('');
       setNewImage(undefined);
       setTab('home');
+    } finally {
+      setPosting(false);
     }
   };
 
   const handleCreateStory = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!storyText.trim() && !storyImage) return;
-
-    const tempStory: SocialStory = {
-      id: `story-${Date.now()}`,
-      author: cleanHandle,
-      text: storyText.trim(),
-      imageDataUrl: storyImage,
-      gradient: storyGradient,
-      createdAt: new Date().toISOString(),
-    };
-    const optimistic = [tempStory, ...stories];
-    setStories(optimistic);
-    saveFeedLocal(posts, optimistic);
-    setShowStoryComposer(false);
-    setStoryText('');
-    setStoryImage(undefined);
-
+    if (!currentUsername || (!storyText.trim() && !storyImage)) return;
     try {
       const res = await fetch('/api/social/stories', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           passcode,
-          author: cleanHandle,
-          text: tempStory.text,
-          imageDataUrl: tempStory.imageDataUrl,
-          gradient: tempStory.gradient,
+          author: currentUsername,
+          text: storyText.trim(),
+          imageDataUrl: storyImage,
+          gradient: storyGradient,
         }),
       });
-      if (res.ok) {
-        const data = (await res.json()) as { posts?: SocialPost[]; stories?: SocialStory[] };
-        if (data.stories) {
-          setStories(data.stories);
-          saveFeedLocal(data.posts || posts, data.stories);
-        }
+      if (res.ok) applySnapshot(await res.json());
+    } finally {
+      setShowStoryComposer(false);
+      setStoryText('');
+      setStoryImage(undefined);
+    }
+  };
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentUsername || savingProfile) return;
+    setSavingProfile(true);
+    try {
+      const res = await fetch('/api/social/profile/update', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          passcode,
+          username: currentUsername,
+          fullName: editFullName,
+          bio: editBio,
+          avatarUrl: editAvatar ?? '',
+        }),
+      });
+      if (res.ok) applySnapshot(await res.json());
+      setShowEditProfile(false);
+    } finally {
+      setSavingProfile(false);
+    }
+  };
+
+  const handleOpenActivity = async () => {
+    setViewingProfileUsername(null);
+    setTab('activity');
+    if (currentUsername && unreadNotifCount > 0) {
+      try {
+        const res = await fetch('/api/social/notifications/read', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ passcode, username: currentUsername }),
+        });
+        if (res.ok) applySnapshot(await res.json());
+      } catch {
+        // ignore
       }
-    } catch {
-      // optimistic story kept
     }
   };
 
   const handleSendDm = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!currentUsername || !activeDmTarget || !dmDraft.trim()) return;
     const text = dmDraft.trim();
-    if (!text) return;
     setDmDraft('');
-
-    const optimistic: DmMessage = {
-      id: `dm-${Date.now()}`,
-      sender: `@${cleanHandle}`,
-      text,
-      createdAt: new Date().toISOString(),
-    };
-    const nextDms = [...dms, optimistic];
-    setDms(nextDms);
     try {
-      localStorage.setItem(DM_KEY, JSON.stringify(nextDms.slice(-100)));
-    } catch {
-      // ignore
-    }
-
-    try {
-      const res = await fetch('/api/secret-chat', {
+      const res = await fetch('/api/social/dms', {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'x-secret-room': 'secondary',
-        },
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          room: 'secondary',
           passcode,
-          sender: `@${cleanHandle}`,
+          from: currentUsername,
+          to: activeDmTarget,
           text,
         }),
       });
-      if (res.ok) {
-        const data = (await res.json()) as { messages?: DmMessage[] };
-        if (Array.isArray(data.messages)) {
-          setDms(data.messages);
-          localStorage.setItem(DM_KEY, JSON.stringify(data.messages.slice(-100)));
-        }
-      }
+      if (res.ok) applySnapshot(await res.json());
     } catch {
       // ignore
     }
   };
 
-  const explorePosts = exploreSavedOnly ? posts.filter((p) => savedIds.includes(p.id)) : posts;
+  const openProfile = (username: string) => {
+    setViewingProfileUsername(username);
+    setProfileSubTab('posts');
+    setTab('profile');
+  };
+
+  const renderAvatar = (username: string, sizeClass = 'w-9 h-9 text-sm') => {
+    const profile = userMap.get(username);
+    if (profile?.avatarUrl) {
+      return (
+        <img
+          src={profile.avatarUrl}
+          alt={username}
+          className={`${sizeClass} rounded-full object-cover shrink-0 border border-slate-200`}
+        />
+      );
+    }
+    return (
+      <div
+        className={`${sizeClass} rounded-full bg-gradient-to-tr ${
+          profile?.avatarGradient || GRADIENTS[0]
+        } text-white font-black flex items-center justify-center shrink-0`}
+      >
+        {username.slice(0, 1).toUpperCase()}
+      </div>
+    );
+  };
+
+  // ================= AUTH SCREEN (INSTAGRAM SIGN IN / SIGN UP) =================
+  if (!currentUsername) {
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="InstaBan Sign In"
+        className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-4"
+      >
+        <div className="bg-white text-slate-900 rounded-3xl max-w-sm w-full p-6 shadow-2xl border border-slate-200 space-y-5 relative">
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close InstaBan"
+            className="absolute top-4 right-4 p-1.5 rounded-full hover:bg-slate-100 text-slate-500"
+          >
+            <X className="w-5 h-5" />
+          </button>
+
+          <div className="text-center space-y-2 pt-1">
+            <div className="w-14 h-14 mx-auto rounded-2xl bg-gradient-to-tr from-amber-500 via-pink-500 to-purple-600 text-white flex items-center justify-center shadow-lg">
+              <Camera className="w-7 h-7" />
+            </div>
+            <h2 className="text-2xl font-black tracking-tight bg-gradient-to-r from-pink-600 via-rose-500 to-amber-500 bg-clip-text text-transparent">
+              InstaBan
+            </h2>
+            <p className="text-xs font-medium text-slate-500">
+              {authMode === 'login'
+                ? 'Sign in to follow creators, post photos & DM'
+                : 'Create your account to join InstaBan'}
+            </p>
+          </div>
+
+          <form onSubmit={handleAuthSubmit} className="space-y-3">
+            <div>
+              <input
+                type="text"
+                required
+                value={authUsername}
+                onChange={(e) => setAuthUsername(e.target.value)}
+                placeholder="Username (e.g. ayush_nayak)"
+                className="w-full rounded-xl bg-slate-50 border border-slate-300 focus:border-pink-500 focus:outline-none px-3.5 py-2.5 text-sm"
+              />
+            </div>
+
+            {authMode === 'signup' && (
+              <>
+                <input
+                  type="text"
+                  required
+                  value={authFullName}
+                  onChange={(e) => setAuthFullName(e.target.value)}
+                  placeholder="Full Name"
+                  className="w-full rounded-xl bg-slate-50 border border-slate-300 focus:border-pink-500 focus:outline-none px-3.5 py-2.5 text-sm"
+                />
+                <input
+                  type="text"
+                  value={authBio}
+                  onChange={(e) => setAuthBio(e.target.value)}
+                  placeholder="Bio (optional)"
+                  className="w-full rounded-xl bg-slate-50 border border-slate-300 focus:border-pink-500 focus:outline-none px-3.5 py-2.5 text-sm"
+                />
+              </>
+            )}
+
+            <input
+              type="password"
+              required
+              value={authPassword}
+              onChange={(e) => setAuthPassword(e.target.value)}
+              placeholder="Password (min 3 characters)"
+              className="w-full rounded-xl bg-slate-50 border border-slate-300 focus:border-pink-500 focus:outline-none px-3.5 py-2.5 text-sm"
+            />
+
+            {authError && (
+              <p className="text-xs font-bold text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2">
+                {authError}
+              </p>
+            )}
+
+            <button
+              type="submit"
+              disabled={authBusy}
+              className="w-full py-2.5 rounded-xl bg-gradient-to-r from-pink-600 via-rose-500 to-amber-500 text-white font-extrabold text-sm shadow-md disabled:opacity-50"
+            >
+              {authBusy
+                ? 'Please wait...'
+                : authMode === 'login'
+                ? 'Log In'
+                : 'Sign Up'}
+            </button>
+          </form>
+
+          <div className="relative flex py-1 items-center">
+            <div className="flex-grow border-t border-slate-200" />
+            <span className="flex-shrink mx-3 text-[11px] font-bold text-slate-400">OR</span>
+            <div className="flex-grow border-t border-slate-200" />
+          </div>
+
+          <button
+            type="button"
+            disabled={authBusy}
+            onClick={handleDemoLogin}
+            className="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-xs shadow transition"
+          >
+            Quick Demo Sign In (@campus_vibes)
+          </button>
+
+          <div className="text-center text-xs text-slate-600 pt-1">
+            {authMode === 'login' ? (
+              <>
+                Don&apos;t have an account?{' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('signup');
+                    setAuthError('');
+                  }}
+                  className="font-extrabold text-pink-600"
+                >
+                  Sign up
+                </button>
+              </>
+            ) : (
+              <>
+                Already have an account?{' '}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode('login');
+                    setAuthError('');
+                  }}
+                  className="font-extrabold text-pink-600"
+                >
+                  Log in
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Computed lists for signed-in UI
+  const visibleFeedPosts =
+    feedFilter === 'following' && currentUser
+      ? posts.filter(
+          (p) => p.author === currentUser.username || currentUser.following.includes(p.author)
+        )
+      : posts;
+
+  const profileTargetUsername = viewingProfileUsername || currentUsername;
+  const profileUser = userMap.get(profileTargetUsername);
+  const isOwnProfile = profileTargetUsername === currentUsername;
+  const profilePosts =
+    isOwnProfile && profileSubTab === 'saved'
+      ? posts.filter((p) => savedIds.includes(p.id))
+      : posts.filter((p) => p.author === profileTargetUsername);
+
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+  const filteredUsers = users.filter(
+    (u) =>
+      u.username !== currentUsername &&
+      (!normalizedQuery ||
+        u.username.toLowerCase().includes(normalizedQuery) ||
+        u.fullName.toLowerCase().includes(normalizedQuery))
+  );
+  const filteredExplorePosts = posts.filter(
+    (p) =>
+      !normalizedQuery ||
+      p.caption.toLowerCase().includes(normalizedQuery) ||
+      p.author.toLowerCase().includes(normalizedQuery) ||
+      (p.location || '').toLowerCase().includes(normalizedQuery)
+  );
+
+  const activeThreadKey = activeDmTarget
+    ? makeThreadKey(currentUsername, activeDmTarget)
+    : null;
+  const activeThreadMessages = activeThreadKey
+    ? dms.filter((d) => d.threadKey === activeThreadKey)
+    : [];
 
   return (
     <div
       role="dialog"
       aria-modal="true"
-      aria-label="InstaBan Social Feed"
+      aria-label="InstaBan App"
       className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center sm:p-4"
     >
-      <div className="bg-white text-slate-900 w-full h-full sm:h-[90vh] sm:max-h-[760px] sm:max-w-md sm:rounded-3xl shadow-2xl flex flex-col overflow-hidden border border-slate-200">
-        {/* Top Instagram-Style App Bar */}
+      <div className="bg-white text-slate-900 w-full h-full sm:h-[92vh] sm:max-h-[780px] sm:max-w-md sm:rounded-3xl shadow-2xl flex flex-col overflow-hidden border border-slate-200">
+        {/* Top Instagram Bar */}
         <header className="px-4 py-3 border-b border-slate-200 bg-white flex items-center justify-between gap-2 shrink-0">
           <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-amber-500 via-pink-500 to-purple-600 text-white flex items-center justify-center shadow">
-              <Camera className="w-4 h-4" />
-            </div>
+            {tab === 'profile' && !isOwnProfile ? (
+              <button
+                type="button"
+                onClick={() => {
+                  setViewingProfileUsername(null);
+                  setTab('home');
+                }}
+                className="p-1 rounded-full hover:bg-slate-100 text-slate-700"
+              >
+                <ArrowLeft className="w-5 h-5" />
+              </button>
+            ) : tab === 'dms' && activeDmTarget ? (
+              <button
+                type="button"
+                onClick={() => setActiveDmTarget(null)}
+                className="p-1 rounded-full hover:bg-slate-100 text-slate-700"
+              >
+                <ArrowLeft className="w-5 h-5" />
+              </button>
+            ) : (
+              <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-amber-500 via-pink-500 to-purple-600 text-white flex items-center justify-center shadow">
+                <Camera className="w-4 h-4" />
+              </div>
+            )}
+
             <span className="font-black text-lg tracking-tight bg-gradient-to-r from-pink-600 via-rose-500 to-amber-500 bg-clip-text text-transparent">
-              InstaBan
+              {tab === 'profile' && !isOwnProfile
+                ? `@${profileTargetUsername}`
+                : tab === 'dms' && activeDmTarget
+                ? activeDmTarget === 'all'
+                  ? 'Community Group'
+                  : `@${activeDmTarget}`
+                : 'InstaBan'}
             </span>
+
+            {tab === 'home' && (
+              <div className="flex items-center bg-slate-100 rounded-full p-0.5 ml-1">
+                <button
+                  type="button"
+                  onClick={() => setFeedFilter('all')}
+                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold transition ${
+                    feedFilter === 'all' ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500'
+                  }`}
+                >
+                  For You
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFeedFilter('following')}
+                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold transition ${
+                    feedFilter === 'following'
+                      ? 'bg-white text-slate-900 shadow-sm'
+                      : 'text-slate-500'
+                  }`}
+                >
+                  Following
+                </button>
+              </div>
+            )}
           </div>
 
-          <div className="flex items-center gap-1.5">
-            <div className="flex items-center bg-slate-100 rounded-full px-2.5 py-1 border border-slate-200">
-              <span className="text-xs font-bold text-slate-400">@</span>
-              <input
-                type="text"
-                value={handle}
-                onChange={(e) => handleUpdateHandle(e.target.value)}
-                maxLength={20}
-                aria-label="Your handle"
-                className="w-24 bg-transparent text-xs font-bold text-slate-800 focus:outline-none"
-              />
-            </div>
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={handleOpenActivity}
+              aria-label="Activity"
+              className="relative p-2 rounded-full hover:bg-slate-100 text-slate-700"
+            >
+              <Heart className={`w-5 h-5 ${tab === 'activity' ? 'fill-rose-500 text-rose-500' : ''}`} />
+              {unreadNotifCount > 0 && (
+                <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-rose-500" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setViewingProfileUsername(null);
+                setTab('dms');
+              }}
+              aria-label="Direct Messages"
+              className="p-2 rounded-full hover:bg-slate-100 text-slate-700"
+            >
+              <Send className={`w-5 h-5 ${tab === 'dms' ? 'text-pink-600' : ''}`} />
+            </button>
             <button
               type="button"
               onClick={onClose}
-              aria-label="Close social app"
-              className="p-1.5 rounded-full hover:bg-slate-100 text-slate-600"
+              aria-label="Close InstaBan"
+              className="p-2 rounded-full hover:bg-slate-100 text-slate-500"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
         </header>
 
-        {/* Main Scrollable Content */}
+        {/* Scrollable Content */}
         <div className="flex-1 overflow-y-auto bg-slate-50">
-          {/* HOME FEED TAB */}
+          {/* ================= HOME FEED ================= */}
           {tab === 'home' && (
             <div className="pb-4">
-              {/* Stories Row */}
+              {/* Stories Bar */}
               <div className="bg-white border-b border-slate-200 px-3 py-3 flex items-center gap-3 overflow-x-auto">
                 <button
                   type="button"
@@ -610,250 +934,329 @@ export const InstaSocialModal: React.FC<InstaSocialModalProps> = ({ passcode, on
                 ))}
               </div>
 
-              {/* Posts Feed */}
-              <div className="space-y-3 pt-2">
-                {posts.map((post) => {
-                  const isLiked = post.likedBy.includes(cleanHandle);
-                  const isSaved = savedIds.includes(post.id);
-                  const isOpenComments = Boolean(expandedComments[post.id]);
-                  const isOwn = post.author === cleanHandle;
+              {/* Posts */}
+              {visibleFeedPosts.length === 0 ? (
+                <div className="text-center py-14 px-6 space-y-2 text-slate-500">
+                  <p className="font-bold text-sm text-slate-700">
+                    No posts in your Following feed yet.
+                  </p>
+                  <p className="text-xs">
+                    Follow people in Explore or switch to For You!
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setTab('explore')}
+                    className="mt-2 px-4 py-2 rounded-xl bg-pink-600 text-white text-xs font-bold"
+                  >
+                    Find People to Follow
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-3 pt-2">
+                  {visibleFeedPosts.map((post) => {
+                    const isLiked = post.likedBy.includes(currentUsername);
+                    const isSaved = savedIds.includes(post.id);
+                    const isOpenComments = Boolean(expandedComments[post.id]);
+                    const isOwn = post.author === currentUsername;
+                    const authorObj = userMap.get(post.author);
+                    const isFollowingAuthor = Boolean(
+                      currentUser?.following.includes(post.author)
+                    );
 
-                  return (
-                    <article
-                      key={post.id}
-                      className="bg-white border-y border-slate-200 overflow-hidden"
-                    >
-                      {/* Post Header */}
-                      <div className="px-3.5 py-2.5 flex items-center justify-between">
-                        <div className="flex items-center gap-2.5">
-                          <div
-                            className={`w-9 h-9 rounded-full bg-gradient-to-tr ${getAvatarColor(
-                              post.author
-                            )} text-white font-black text-sm flex items-center justify-center`}
+                    return (
+                      <article
+                        key={post.id}
+                        className="bg-white border-y border-slate-200 overflow-hidden"
+                      >
+                        <div className="px-3.5 py-2.5 flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => openProfile(post.author)}
+                            className="flex items-center gap-2.5 text-left min-w-0"
                           >
-                            {post.author.slice(0, 1).toUpperCase()}
-                          </div>
-                          <div>
-                            <div className="text-xs font-extrabold text-slate-900">
-                              @{post.author}
+                            {renderAvatar(post.author, 'w-9 h-9 text-sm')}
+                            <div className="min-w-0">
+                              <div className="text-xs font-extrabold text-slate-900 flex items-center gap-1">
+                                <span className="truncate">@{post.author}</span>
+                                {authorObj?.verified && (
+                                  <BadgeCheck className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+                                )}
+                              </div>
+                              <div className="text-[11px] text-slate-500 truncate">
+                                {post.location ? `${post.location} • ` : ''}
+                                {formatRelativeTime(post.createdAt)}
+                              </div>
                             </div>
-                            <div className="text-[11px] text-slate-500">
-                              {post.location ? `${post.location} • ` : ''}
-                              {formatRelativeTime(post.createdAt)}
-                            </div>
+                          </button>
+
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {!isOwn && (
+                              <button
+                                type="button"
+                                onClick={() => handleToggleFollow(post.author)}
+                                className={`px-3 py-1 rounded-lg text-xs font-extrabold transition ${
+                                  isFollowingAuthor
+                                    ? 'bg-slate-100 text-slate-700 border border-slate-200'
+                                    : 'bg-sky-500 hover:bg-sky-600 text-white'
+                                }`}
+                              >
+                                {isFollowingAuthor ? 'Following' : 'Follow'}
+                              </button>
+                            )}
+                            {isOwn && (
+                              <button
+                                type="button"
+                                onClick={() => handleDeletePost(post.id)}
+                                aria-label="Delete your post"
+                                className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition"
+                              >
+                                <Trash2 className="w-4 h-4" />
+                              </button>
+                            )}
                           </div>
                         </div>
 
-                        {isOwn && (
+                        <div
+                          onDoubleClick={() => handleToggleLike(post.id, true)}
+                          className="relative select-none cursor-pointer bg-slate-900"
+                        >
+                          {post.imageDataUrl ? (
+                            <img
+                              src={post.imageDataUrl}
+                              alt={post.caption || 'Social post'}
+                              className="w-full max-h-[380px] object-cover"
+                            />
+                          ) : (
+                            <div
+                              className={`w-full min-h-[240px] bg-gradient-to-br ${
+                                post.gradient || GRADIENTS[0]
+                              } p-6 flex items-center justify-center text-center`}
+                            >
+                              <p className="text-white font-extrabold text-lg leading-snug drop-shadow">
+                                {post.caption}
+                              </p>
+                            </div>
+                          )}
+
+                          {heartPopId === post.id && (
+                            <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                              <Heart className="w-20 h-20 text-white fill-rose-500 drop-shadow-2xl animate-ping" />
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="px-3.5 pt-2.5 pb-1 flex items-center justify-between">
+                          <div className="flex items-center gap-4">
+                            <button
+                              type="button"
+                              onClick={() => handleToggleLike(post.id)}
+                              aria-label="Like post"
+                              className="hover:scale-105 transition"
+                            >
+                              <Heart
+                                className={`w-6 h-6 ${
+                                  isLiked ? 'fill-rose-500 text-rose-500' : 'text-slate-800'
+                                }`}
+                              />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedComments((prev) => ({
+                                  ...prev,
+                                  [post.id]: !prev[post.id],
+                                }))
+                              }
+                              aria-label="Toggle comments"
+                              className="text-slate-800 hover:text-pink-600 transition"
+                            >
+                              <MessageCircle className="w-6 h-6" />
+                            </button>
+                          </div>
+
                           <button
                             type="button"
-                            onClick={() => handleDeletePost(post.id)}
-                            aria-label="Delete your post"
-                            className="p-1.5 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 transition"
+                            onClick={() => toggleSavePost(post.id)}
+                            aria-label="Save post"
+                            className="text-slate-800 hover:text-amber-600 transition"
                           >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        )}
-                      </div>
-
-                      {/* Post Visual (Double Tap to Like) */}
-                      <div
-                        onDoubleClick={() => handleToggleLike(post.id, true)}
-                        className="relative select-none cursor-pointer bg-slate-900"
-                      >
-                        {post.imageDataUrl ? (
-                          <img
-                            src={post.imageDataUrl}
-                            alt={post.caption || 'Social post'}
-                            className="w-full max-h-[380px] object-cover"
-                          />
-                        ) : (
-                          <div
-                            className={`w-full min-h-[240px] bg-gradient-to-br ${
-                              post.gradient || GRADIENTS[0]
-                            } p-6 flex items-center justify-center text-center`}
-                          >
-                            <p className="text-white font-extrabold text-lg leading-snug drop-shadow">
-                              {post.caption}
-                            </p>
-                          </div>
-                        )}
-
-                        {heartPopId === post.id && (
-                          <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-                            <Heart className="w-20 h-20 text-white fill-rose-500 drop-shadow-2xl animate-ping" />
-                          </div>
-                        )}
-                      </div>
-
-                      {/* Action Bar */}
-                      <div className="px-3.5 pt-2.5 pb-1 flex items-center justify-between">
-                        <div className="flex items-center gap-4">
-                          <button
-                            type="button"
-                            onClick={() => handleToggleLike(post.id)}
-                            aria-label="Like post"
-                            className="flex items-center gap-1 text-slate-800 hover:scale-105 transition"
-                          >
-                            <Heart
+                            <Bookmark
                               className={`w-6 h-6 ${
-                                isLiked ? 'fill-rose-500 text-rose-500' : 'text-slate-800'
+                                isSaved ? 'fill-slate-900 text-slate-900' : 'text-slate-800'
                               }`}
                             />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setExpandedComments((prev) => ({
-                                ...prev,
-                                [post.id]: !prev[post.id],
-                              }))
-                            }
-                            aria-label="Toggle comments"
-                            className="text-slate-800 hover:text-pink-600 transition"
-                          >
-                            <MessageCircle className="w-6 h-6" />
-                          </button>
                         </div>
 
-                        <button
-                          type="button"
-                          onClick={() => toggleSavePost(post.id)}
-                          aria-label="Save post"
-                          className="text-slate-800 hover:text-amber-600 transition"
-                        >
-                          <Bookmark
-                            className={`w-6 h-6 ${
-                              isSaved ? 'fill-slate-900 text-slate-900' : 'text-slate-800'
-                            }`}
-                          />
-                        </button>
-                      </div>
-
-                      {/* Likes, Caption & Comments */}
-                      <div className="px-3.5 pb-3 space-y-1.5">
-                        <div className="text-xs font-extrabold text-slate-900">
-                          {post.likedBy.length}{' '}
-                          {post.likedBy.length === 1 ? 'like' : 'likes'}
-                        </div>
-
-                        {post.imageDataUrl && post.caption && (
-                          <p className="text-xs text-slate-800 leading-relaxed">
-                            <span className="font-extrabold mr-1.5">@{post.author}</span>
-                            {post.caption}
-                          </p>
-                        )}
-
-                        {post.comments.length > 0 && (
+                        <div className="px-3.5 pb-3 space-y-1.5">
                           <button
                             type="button"
-                            onClick={() =>
-                              setExpandedComments((prev) => ({
-                                ...prev,
-                                [post.id]: !isOpenComments,
-                              }))
-                            }
-                            className="text-xs font-semibold text-slate-500"
+                            onClick={() => setLikesModalPost(post)}
+                            className="text-xs font-extrabold text-slate-900 hover:underline"
                           >
-                            {isOpenComments
-                              ? 'Hide comments'
-                              : `View all ${post.comments.length} comment${
-                                  post.comments.length === 1 ? '' : 's'
-                                }`}
+                            {post.likedBy.length}{' '}
+                            {post.likedBy.length === 1 ? 'like' : 'likes'}
                           </button>
-                        )}
 
-                        {isOpenComments && (
-                          <div className="space-y-1 pt-1">
-                            {post.comments.map((cmt) => (
-                              <p key={cmt.id} className="text-xs text-slate-800">
-                                <span className="font-extrabold mr-1.5">@{cmt.author}</span>
-                                {cmt.text}
-                              </p>
-                            ))}
-                          </div>
-                        )}
+                          {post.imageDataUrl && post.caption && (
+                            <p className="text-xs text-slate-800 leading-relaxed">
+                              <button
+                                type="button"
+                                onClick={() => openProfile(post.author)}
+                                className="font-extrabold mr-1.5 hover:underline"
+                              >
+                                @{post.author}
+                              </button>
+                              {post.caption}
+                            </p>
+                          )}
 
-                        <form
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            handleAddComment(post.id);
-                          }}
-                          className="flex items-center gap-2 pt-1.5 border-t border-slate-100"
-                        >
-                          <input
-                            type="text"
-                            value={commentDrafts[post.id] || ''}
-                            onChange={(e) =>
-                              setCommentDrafts((prev) => ({
-                                ...prev,
-                                [post.id]: e.target.value,
-                              }))
-                            }
-                            placeholder="Add a comment..."
-                            className="flex-1 text-xs bg-transparent focus:outline-none text-slate-800 placeholder:text-slate-400"
-                          />
-                          <button
-                            type="submit"
-                            disabled={!(commentDrafts[post.id] || '').trim()}
-                            className="text-xs font-extrabold text-pink-600 disabled:opacity-40"
+                          {post.comments.length > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedComments((prev) => ({
+                                  ...prev,
+                                  [post.id]: !isOpenComments,
+                                }))
+                              }
+                              className="block text-xs font-semibold text-slate-500"
+                            >
+                              {isOpenComments
+                                ? 'Hide comments'
+                                : `View all ${post.comments.length} comment${
+                                    post.comments.length === 1 ? '' : 's'
+                                  }`}
+                            </button>
+                          )}
+
+                          {isOpenComments && (
+                            <div className="space-y-1 pt-1">
+                              {post.comments.map((cmt) => (
+                                <p key={cmt.id} className="text-xs text-slate-800">
+                                  <button
+                                    type="button"
+                                    onClick={() => openProfile(cmt.author)}
+                                    className="font-extrabold mr-1.5 hover:underline"
+                                  >
+                                    @{cmt.author}
+                                  </button>
+                                  {cmt.text}
+                                </p>
+                              ))}
+                            </div>
+                          )}
+
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              handleAddComment(post.id);
+                            }}
+                            className="flex items-center gap-2 pt-1.5 border-t border-slate-100"
                           >
-                            Post
-                          </button>
-                        </form>
-                      </div>
-                    </article>
-                  );
-                })}
-              </div>
+                            <input
+                              type="text"
+                              value={commentDrafts[post.id] || ''}
+                              onChange={(e) =>
+                                setCommentDrafts((prev) => ({
+                                  ...prev,
+                                  [post.id]: e.target.value,
+                                }))
+                              }
+                              placeholder="Add a comment..."
+                              className="flex-1 text-xs bg-transparent focus:outline-none text-slate-800 placeholder:text-slate-400"
+                            />
+                            <button
+                              type="submit"
+                              disabled={!(commentDrafts[post.id] || '').trim()}
+                              className="text-xs font-extrabold text-pink-600 disabled:opacity-40"
+                            >
+                              Post
+                            </button>
+                          </form>
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
 
-          {/* EXPLORE / SAVED GRID TAB */}
+          {/* ================= SEARCH & EXPLORE TAB ================= */}
           {tab === 'explore' && (
-            <div className="p-3 space-y-3">
-              <div className="flex items-center justify-between">
-                <h3 className="text-sm font-extrabold text-slate-900">
-                  {exploreSavedOnly ? 'Saved Posts' : 'Explore Grid'}
+            <div className="p-3 space-y-4">
+              <div className="relative">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-3" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Search people, captions, or locations..."
+                  className="w-full rounded-xl bg-white border border-slate-300 pl-9 pr-3 py-2 text-xs font-semibold focus:outline-none focus:border-pink-500"
+                />
+              </div>
+
+              {/* Accounts / Suggested */}
+              <div className="space-y-2">
+                <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
+                  {normalizedQuery ? 'Matching Accounts' : 'Suggested For You'}
                 </h3>
-                <div className="flex gap-1.5">
-                  <button
-                    type="button"
-                    onClick={() => setExploreSavedOnly(false)}
-                    className={`px-3 py-1 rounded-full text-xs font-bold ${
-                      !exploreSavedOnly
-                        ? 'bg-slate-900 text-white'
-                        : 'bg-white border border-slate-300 text-slate-700'
-                    }`}
-                  >
-                    All ({posts.length})
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setExploreSavedOnly(true)}
-                    className={`px-3 py-1 rounded-full text-xs font-bold ${
-                      exploreSavedOnly
-                        ? 'bg-slate-900 text-white'
-                        : 'bg-white border border-slate-300 text-slate-700'
-                    }`}
-                  >
-                    Saved ({savedIds.length})
-                  </button>
+                <div className="space-y-1.5">
+                  {filteredUsers.map((u) => {
+                    const isFollowing = Boolean(currentUser?.following.includes(u.username));
+                    return (
+                      <div
+                        key={u.username}
+                        className="bg-white border border-slate-200 rounded-2xl px-3 py-2.5 flex items-center justify-between gap-2"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => openProfile(u.username)}
+                          className="flex items-center gap-2.5 text-left min-w-0"
+                        >
+                          {renderAvatar(u.username, 'w-10 h-10 text-sm')}
+                          <div className="min-w-0">
+                            <div className="text-xs font-extrabold text-slate-900 flex items-center gap-1">
+                              <span className="truncate">@{u.username}</span>
+                              {u.verified && <BadgeCheck className="w-3.5 h-3.5 text-sky-500" />}
+                            </div>
+                            <div className="text-[11px] text-slate-500 truncate">{u.fullName}</div>
+                          </div>
+                        </button>
+
+                        <button
+                          type="button"
+                          onClick={() => handleToggleFollow(u.username)}
+                          className={`px-3.5 py-1.5 rounded-xl text-xs font-extrabold shrink-0 transition ${
+                            isFollowing
+                              ? 'bg-slate-100 text-slate-800 border border-slate-200'
+                              : 'bg-sky-500 hover:bg-sky-600 text-white'
+                          }`}
+                        >
+                          {isFollowing ? 'Following' : 'Follow'}
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
 
-              {explorePosts.length === 0 ? (
-                <div className="text-center py-14 text-slate-500 text-sm">
-                  No posts here yet.
-                </div>
-              ) : (
+              {/* Explore Grid */}
+              <div className="space-y-2">
+                <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-500">
+                  Explore Posts ({filteredExplorePosts.length})
+                </h3>
                 <div className="grid grid-cols-3 gap-1.5">
-                  {explorePosts.map((post) => (
+                  {filteredExplorePosts.map((post) => (
                     <button
                       key={post.id}
                       type="button"
-                      onClick={() => setTab('home')}
-                      className="aspect-square rounded-lg overflow-hidden bg-slate-200 relative group"
+                      onClick={() => {
+                        setFeedFilter('all');
+                        setTab('home');
+                      }}
+                      className="aspect-square rounded-lg overflow-hidden bg-slate-200 relative"
                     >
                       {post.imageDataUrl ? (
                         <img
@@ -875,11 +1278,11 @@ export const InstaSocialModal: React.FC<InstaSocialModalProps> = ({ passcode, on
                     </button>
                   ))}
                 </div>
-              )}
+              </div>
             </div>
           )}
 
-          {/* CREATE POST TAB */}
+          {/* ================= CREATE POST TAB ================= */}
           {tab === 'create' && (
             <form onSubmit={handleCreatePost} className="p-4 space-y-4">
               <div className="flex items-center gap-2">
@@ -895,8 +1298,7 @@ export const InstaSocialModal: React.FC<InstaSocialModalProps> = ({ passcode, on
                   onChange={async (e) => {
                     const file = e.target.files?.[0];
                     if (file) {
-                      const compressed = await compressImageFile(file);
-                      setNewImage(compressed);
+                      setNewImage(await compressImageFile(file));
                     }
                   }}
                 />
@@ -974,73 +1376,360 @@ export const InstaSocialModal: React.FC<InstaSocialModalProps> = ({ passcode, on
             </form>
           )}
 
-          {/* DIRECT MESSAGES TAB */}
-          {tab === 'dms' && (
-            <div className="flex flex-col h-full">
-              <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
-                {dms.length === 0 ? (
-                  <div className="text-center py-14 text-slate-500 text-xs">
-                    No DMs yet. Say hi to anyone in InstaBan!
+          {/* ================= ACTIVITY / NOTIFICATIONS TAB ================= */}
+          {tab === 'activity' && (
+            <div className="p-3 space-y-2.5">
+              <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 px-1">
+                Notifications
+              </h3>
+              {notifications.length === 0 ? (
+                <div className="text-center py-14 text-slate-500 text-xs">
+                  No activity yet. Likes, comments, follows, and DMs appear here.
+                </div>
+              ) : (
+                notifications.map((notif) => (
+                  <button
+                    key={notif.id}
+                    type="button"
+                    onClick={() => openProfile(notif.actor)}
+                    className="w-full bg-white border border-slate-200 rounded-2xl px-3.5 py-2.5 flex items-center justify-between gap-2.5 text-left"
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      {renderAvatar(notif.actor, 'w-9 h-9 text-xs')}
+                      <p className="text-xs text-slate-800 leading-snug">
+                        <span className="font-extrabold">@{notif.actor}</span> {notif.text}{' '}
+                        <span className="text-slate-400">
+                          • {formatRelativeTime(notif.createdAt)}
+                        </span>
+                      </p>
+                    </div>
+                    {!notif.read && <span className="w-2 h-2 rounded-full bg-pink-500 shrink-0" />}
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+
+          {/* ================= PROFILE TAB (SELF OR VISITING USER) ================= */}
+          {tab === 'profile' && profileUser && (
+            <div className="pb-6">
+              <div className="bg-white border-b border-slate-200 p-4 space-y-4">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="p-1 rounded-full bg-gradient-to-tr from-amber-400 via-pink-500 to-purple-600">
+                    <div className="p-0.5 rounded-full bg-white">
+                      {renderAvatar(profileUser.username, 'w-16 h-16 text-xl')}
+                    </div>
+                  </div>
+
+                  <div className="flex-1 grid grid-cols-3 text-center">
+                    <div>
+                      <div className="text-base font-black text-slate-900">
+                        {posts.filter((p) => p.author === profileUser.username).length}
+                      </div>
+                      <div className="text-[11px] text-slate-500 font-semibold">Posts</div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setFollowListModal({
+                          title: 'Followers',
+                          usernames: profileUser.followers,
+                        })
+                      }
+                      className="hover:bg-slate-50 rounded-xl py-1"
+                    >
+                      <div className="text-base font-black text-slate-900">
+                        {profileUser.followers.length}
+                      </div>
+                      <div className="text-[11px] text-slate-500 font-semibold">Followers</div>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setFollowListModal({
+                          title: 'Following',
+                          usernames: profileUser.following,
+                        })
+                      }
+                      className="hover:bg-slate-50 rounded-xl py-1"
+                    >
+                      <div className="text-base font-black text-slate-900">
+                        {profileUser.following.length}
+                      </div>
+                      <div className="text-[11px] text-slate-500 font-semibold">Following</div>
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="text-sm font-extrabold text-slate-900 flex items-center gap-1">
+                    <span>{profileUser.fullName}</span>
+                    {profileUser.verified && <BadgeCheck className="w-4 h-4 text-sky-500" />}
+                  </div>
+                  <div className="text-xs text-slate-500 font-semibold">@{profileUser.username}</div>
+                  {profileUser.bio && (
+                    <p className="text-xs text-slate-700 mt-1.5 leading-relaxed">
+                      {profileUser.bio}
+                    </p>
+                  )}
+                </div>
+
+                {isOwnProfile ? (
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditFullName(profileUser.fullName);
+                        setEditBio(profileUser.bio);
+                        setEditAvatar(profileUser.avatarUrl);
+                        setShowEditProfile(true);
+                      }}
+                      className="py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-900 text-xs font-extrabold"
+                    >
+                      Edit Profile
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleLogout}
+                      className="py-2 rounded-xl bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-extrabold flex items-center justify-center gap-1.5"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      <span>Log Out</span>
+                    </button>
                   </div>
                 ) : (
-                  dms.map((dm) => {
-                    const isMine = dm.sender === `@${cleanHandle}`;
-                    return (
-                      <div
-                        key={dm.id}
-                        className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
-                      >
-                        <span className="text-[10px] font-bold text-slate-500 px-1 mb-0.5">
-                          {dm.sender}
-                        </span>
-                        <div
-                          className={`max-w-[80%] rounded-2xl px-3.5 py-2 text-xs leading-snug ${
-                            isMine
-                              ? 'bg-gradient-to-r from-pink-600 to-rose-500 text-white rounded-br-sm'
-                              : 'bg-white border border-slate-200 text-slate-800 rounded-bl-sm'
-                          }`}
-                        >
-                          {dm.text}
-                        </div>
-                      </div>
-                    );
-                  })
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => handleToggleFollow(profileUser.username)}
+                      className={`py-2 rounded-xl text-xs font-extrabold flex items-center justify-center gap-1.5 transition ${
+                        currentUser?.following.includes(profileUser.username)
+                          ? 'bg-slate-100 text-slate-800 border border-slate-300'
+                          : 'bg-sky-500 hover:bg-sky-600 text-white'
+                      }`}
+                    >
+                      {currentUser?.following.includes(profileUser.username) ? (
+                        <>
+                          <Check className="w-3.5 h-3.5" />
+                          <span>Following</span>
+                        </>
+                      ) : (
+                        <>
+                          <UserPlus className="w-3.5 h-3.5" />
+                          <span>Follow</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setActiveDmTarget(profileUser.username);
+                        setTab('dms');
+                      }}
+                      className="py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-900 text-xs font-extrabold flex items-center justify-center gap-1.5"
+                    >
+                      <MessageCircle className="w-3.5 h-3.5" />
+                      <span>Message</span>
+                    </button>
+                  </div>
                 )}
-                <div ref={dmBottomRef} />
               </div>
 
-              <form
-                onSubmit={handleSendDm}
-                className="p-2.5 bg-white border-t border-slate-200 flex items-center gap-2"
-              >
-                <input
-                  type="text"
-                  value={dmDraft}
-                  onChange={(e) => setDmDraft(e.target.value)}
-                  placeholder="Message..."
-                  className="flex-1 rounded-full bg-slate-100 border border-slate-200 px-3.5 py-2 text-xs focus:outline-none focus:border-pink-400"
-                />
-                <button
-                  type="submit"
-                  disabled={!dmDraft.trim()}
-                  className="p-2 rounded-full bg-pink-600 text-white disabled:opacity-40"
-                >
-                  <Send className="w-4 h-4" />
-                </button>
-              </form>
+              {isOwnProfile && (
+                <div className="grid grid-cols-2 bg-white border-b border-slate-200">
+                  <button
+                    type="button"
+                    onClick={() => setProfileSubTab('posts')}
+                    className={`py-2.5 flex items-center justify-center gap-1.5 text-xs font-bold border-b-2 ${
+                      profileSubTab === 'posts'
+                        ? 'border-slate-900 text-slate-900'
+                        : 'border-transparent text-slate-400'
+                    }`}
+                  >
+                    <Grid className="w-4 h-4" />
+                    <span>Posts</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setProfileSubTab('saved')}
+                    className={`py-2.5 flex items-center justify-center gap-1.5 text-xs font-bold border-b-2 ${
+                      profileSubTab === 'saved'
+                        ? 'border-slate-900 text-slate-900'
+                        : 'border-transparent text-slate-400'
+                    }`}
+                  >
+                    <Bookmark className="w-4 h-4" />
+                    <span>Saved</span>
+                  </button>
+                </div>
+              )}
+
+              {profilePosts.length === 0 ? (
+                <div className="text-center py-12 text-xs text-slate-500">
+                  No posts yet.
+                </div>
+              ) : (
+                <div className="grid grid-cols-3 gap-1 p-1">
+                  {profilePosts.map((post) => (
+                    <button
+                      key={post.id}
+                      type="button"
+                      onClick={() => {
+                        setFeedFilter('all');
+                        setTab('home');
+                      }}
+                      className="aspect-square bg-slate-200 overflow-hidden"
+                    >
+                      {post.imageDataUrl ? (
+                        <img
+                          src={post.imageDataUrl}
+                          alt={post.caption}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <div
+                          className={`w-full h-full bg-gradient-to-br ${
+                            post.gradient || GRADIENTS[0]
+                          } p-2 flex items-center justify-center`}
+                        >
+                          <p className="text-[10px] font-bold text-white line-clamp-4">
+                            {post.caption}
+                          </p>
+                        </div>
+                      )}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* ================= DIRECT MESSAGES (1-ON-1 & GROUP) ================= */}
+          {tab === 'dms' && (
+            <div className="flex flex-col h-full">
+              {!activeDmTarget ? (
+                <div className="p-3 space-y-2">
+                  <h3 className="text-xs font-extrabold uppercase tracking-wider text-slate-500 px-1">
+                    Messages
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => setActiveDmTarget('all')}
+                    className="w-full bg-white border border-slate-200 rounded-2xl px-3.5 py-3 flex items-center justify-between text-left hover:bg-slate-50"
+                  >
+                    <div className="flex items-center gap-3">
+                      <div className="w-10 h-10 rounded-full bg-gradient-to-tr from-pink-600 to-amber-500 text-white font-black text-sm flex items-center justify-center">
+                        #
+                      </div>
+                      <div>
+                        <div className="text-xs font-extrabold text-slate-900">
+                          Community Group Chat
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          Everyone on InstaBan
+                        </div>
+                      </div>
+                    </div>
+                  </button>
+
+                  {users
+                    .filter((u) => u.username !== currentUsername)
+                    .map((u) => {
+                      const tk = makeThreadKey(currentUsername, u.username);
+                      const lastMsg = dms.filter((d) => d.threadKey === tk).slice(-1)[0];
+                      return (
+                        <button
+                          key={u.username}
+                          type="button"
+                          onClick={() => setActiveDmTarget(u.username)}
+                          className="w-full bg-white border border-slate-200 rounded-2xl px-3.5 py-2.5 flex items-center justify-between text-left hover:bg-slate-50"
+                        >
+                          <div className="flex items-center gap-3 min-w-0">
+                            {renderAvatar(u.username, 'w-10 h-10 text-sm')}
+                            <div className="min-w-0">
+                              <div className="text-xs font-extrabold text-slate-900">
+                                @{u.username}
+                              </div>
+                              <div className="text-[11px] text-slate-500 truncate">
+                                {lastMsg ? lastMsg.text : `Message ${u.fullName}`}
+                              </div>
+                            </div>
+                          </div>
+                        </button>
+                      );
+                    })}
+                </div>
+              ) : (
+                <>
+                  <div className="flex-1 overflow-y-auto p-3 space-y-2.5">
+                    {activeThreadMessages.length === 0 ? (
+                      <div className="text-center py-14 text-slate-500 text-xs">
+                        No messages yet. Say hi!
+                      </div>
+                    ) : (
+                      activeThreadMessages.map((dm) => {
+                        const isMine = dm.from === currentUsername;
+                        return (
+                          <div
+                            key={dm.id}
+                            className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
+                          >
+                            <span className="text-[10px] font-bold text-slate-500 px-1 mb-0.5">
+                              @{dm.from}
+                            </span>
+                            <div
+                              className={`max-w-[80%] rounded-2xl px-3.5 py-2 text-xs leading-snug ${
+                                isMine
+                                  ? 'bg-gradient-to-r from-pink-600 to-rose-500 text-white rounded-br-sm'
+                                  : 'bg-white border border-slate-200 text-slate-800 rounded-bl-sm'
+                              }`}
+                            >
+                              {dm.text}
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                    <div ref={dmBottomRef} />
+                  </div>
+
+                  <form
+                    onSubmit={handleSendDm}
+                    className="p-2.5 bg-white border-t border-slate-200 flex items-center gap-2"
+                  >
+                    <input
+                      type="text"
+                      value={dmDraft}
+                      onChange={(e) => setDmDraft(e.target.value)}
+                      placeholder="Message..."
+                      className="flex-1 rounded-full bg-slate-100 border border-slate-200 px-3.5 py-2 text-xs focus:outline-none focus:border-pink-400"
+                    />
+                    <button
+                      type="submit"
+                      disabled={!dmDraft.trim()}
+                      className="p-2 rounded-full bg-pink-600 text-white disabled:opacity-40"
+                    >
+                      <Send className="w-4 h-4" />
+                    </button>
+                  </form>
+                </>
+              )}
             </div>
           )}
         </div>
 
-        {/* Bottom Instagram Navigation */}
+        {/* Bottom 5-Tab Instagram Navigation */}
         <nav
-          aria-label="Social Navigation"
-          className="bg-white border-t border-slate-200 px-6 py-2.5 flex items-center justify-between shrink-0"
+          aria-label="Instagram Navigation"
+          className="bg-white border-t border-slate-200 px-5 py-2 flex items-center justify-between shrink-0"
         >
           <button
             type="button"
-            onClick={() => setTab('home')}
-            aria-label="Home Feed"
+            onClick={() => {
+              setViewingProfileUsername(null);
+              setTab('home');
+            }}
+            aria-label="Home"
             className={`p-1.5 rounded-xl ${
               tab === 'home' ? 'text-pink-600' : 'text-slate-500 hover:text-slate-900'
             }`}
@@ -1049,8 +1738,11 @@ export const InstaSocialModal: React.FC<InstaSocialModalProps> = ({ passcode, on
           </button>
           <button
             type="button"
-            onClick={() => setTab('explore')}
-            aria-label="Explore Grid"
+            onClick={() => {
+              setViewingProfileUsername(null);
+              setTab('explore');
+            }}
+            aria-label="Search and Explore"
             className={`p-1.5 rounded-xl ${
               tab === 'explore' ? 'text-pink-600' : 'text-slate-500 hover:text-slate-900'
             }`}
@@ -1059,7 +1751,10 @@ export const InstaSocialModal: React.FC<InstaSocialModalProps> = ({ passcode, on
           </button>
           <button
             type="button"
-            onClick={() => setTab('create')}
+            onClick={() => {
+              setViewingProfileUsername(null);
+              setTab('create');
+            }}
             aria-label="Create Post"
             className={`p-1.5 rounded-xl ${
               tab === 'create' ? 'text-pink-600' : 'text-slate-500 hover:text-slate-900'
@@ -1069,13 +1764,29 @@ export const InstaSocialModal: React.FC<InstaSocialModalProps> = ({ passcode, on
           </button>
           <button
             type="button"
-            onClick={() => setTab('dms')}
-            aria-label="Direct Messages"
-            className={`p-1.5 rounded-xl ${
-              tab === 'dms' ? 'text-pink-600' : 'text-slate-500 hover:text-slate-900'
+            onClick={handleOpenActivity}
+            aria-label="Notifications"
+            className={`relative p-1.5 rounded-xl ${
+              tab === 'activity' ? 'text-pink-600' : 'text-slate-500 hover:text-slate-900'
             }`}
           >
-            <Send className="w-6 h-6" />
+            <Heart className={`w-6 h-6 ${tab === 'activity' ? 'fill-pink-100' : ''}`} />
+            {unreadNotifCount > 0 && (
+              <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-rose-500" />
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setViewingProfileUsername(currentUsername);
+              setTab('profile');
+            }}
+            aria-label="Profile"
+            className={`p-1 rounded-full border-2 ${
+              tab === 'profile' && isOwnProfile ? 'border-pink-600' : 'border-transparent'
+            }`}
+          >
+            {currentUser ? renderAvatar(currentUser.username, 'w-6 h-6 text-[10px]') : <UserIcon className="w-6 h-6" />}
           </button>
         </nav>
 
@@ -1086,12 +1797,17 @@ export const InstaSocialModal: React.FC<InstaSocialModalProps> = ({ passcode, on
               className={`relative w-full max-w-sm h-[76vh] rounded-3xl overflow-hidden bg-gradient-to-br ${activeStory.gradient} flex flex-col justify-between p-5 text-white shadow-2xl`}
             >
               <div className="flex items-center justify-between z-10">
-                <div className="flex items-center gap-2">
-                  <div className="w-8 h-8 rounded-full bg-white/25 font-black text-xs flex items-center justify-center">
-                    {activeStory.author.slice(0, 1).toUpperCase()}
-                  </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveStory(null);
+                    openProfile(activeStory.author);
+                  }}
+                  className="flex items-center gap-2"
+                >
+                  {renderAvatar(activeStory.author, 'w-8 h-8 text-xs')}
                   <span className="text-sm font-extrabold">@{activeStory.author}</span>
-                </div>
+                </button>
                 <button
                   type="button"
                   onClick={() => setActiveStory(null)}
@@ -1179,6 +1895,147 @@ export const InstaSocialModal: React.FC<InstaSocialModalProps> = ({ passcode, on
                 className="w-full py-2.5 rounded-xl bg-gradient-to-r from-pink-600 to-amber-500 text-white font-extrabold text-sm disabled:opacity-40"
               >
                 Post Story
+              </button>
+            </form>
+          </div>
+        )}
+
+        {/* Likes Modal */}
+        {likesModalPost && (
+          <div className="fixed inset-0 z-60 bg-black/65 flex items-center justify-center p-4">
+            <div className="bg-white rounded-3xl max-w-xs w-full p-4 shadow-2xl space-y-3">
+              <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                <h4 className="font-extrabold text-sm text-slate-900">Likes</h4>
+                <button
+                  type="button"
+                  onClick={() => setLikesModalPost(null)}
+                  className="p-1 rounded-full hover:bg-slate-100"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              {likesModalPost.likedBy.length === 0 ? (
+                <p className="text-xs text-slate-500 py-4 text-center">No likes yet.</p>
+              ) : (
+                <div className="max-h-60 overflow-y-auto space-y-2">
+                  {likesModalPost.likedBy.map((u) => (
+                    <button
+                      key={u}
+                      type="button"
+                      onClick={() => {
+                        setLikesModalPost(null);
+                        openProfile(u);
+                      }}
+                      className="w-full flex items-center gap-2.5 text-left hover:bg-slate-50 p-1.5 rounded-xl"
+                    >
+                      {renderAvatar(u, 'w-8 h-8 text-xs')}
+                      <span className="text-xs font-extrabold text-slate-900">@{u}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Followers / Following Modal */}
+        {followListModal && (
+          <div className="fixed inset-0 z-60 bg-black/65 flex items-center justify-center p-4">
+            <div className="bg-white rounded-3xl max-w-xs w-full p-4 shadow-2xl space-y-3">
+              <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+                <h4 className="font-extrabold text-sm text-slate-900">{followListModal.title}</h4>
+                <button
+                  type="button"
+                  onClick={() => setFollowListModal(null)}
+                  className="p-1 rounded-full hover:bg-slate-100"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              {followListModal.usernames.length === 0 ? (
+                <p className="text-xs text-slate-500 py-4 text-center">No accounts yet.</p>
+              ) : (
+                <div className="max-h-60 overflow-y-auto space-y-2">
+                  {followListModal.usernames.map((u) => (
+                    <button
+                      key={u}
+                      type="button"
+                      onClick={() => {
+                        setFollowListModal(null);
+                        openProfile(u);
+                      }}
+                      className="w-full flex items-center gap-2.5 text-left hover:bg-slate-50 p-1.5 rounded-xl"
+                    >
+                      {renderAvatar(u, 'w-8 h-8 text-xs')}
+                      <span className="text-xs font-extrabold text-slate-900">@{u}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Edit Profile Modal */}
+        {showEditProfile && (
+          <div className="fixed inset-0 z-60 bg-black/70 flex items-center justify-center p-4">
+            <form
+              onSubmit={handleSaveProfile}
+              className="bg-white rounded-3xl max-w-sm w-full p-5 space-y-3 shadow-2xl"
+            >
+              <div className="flex items-center justify-between">
+                <h4 className="font-extrabold text-base text-slate-900">Edit Profile</h4>
+                <button
+                  type="button"
+                  onClick={() => setShowEditProfile(false)}
+                  className="p-1 rounded-full hover:bg-slate-100"
+                >
+                  <X className="w-5 h-5 text-slate-600" />
+                </button>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  Profile Photo
+                </label>
+                <input
+                  type="file"
+                  accept="image/*"
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    if (file) setEditAvatar(await compressImageFile(file, 320));
+                  }}
+                  className="w-full text-xs text-slate-600"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Full Name</label>
+                <input
+                  type="text"
+                  required
+                  value={editFullName}
+                  onChange={(e) => setEditFullName(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">Bio</label>
+                <textarea
+                  rows={3}
+                  value={editBio}
+                  onChange={(e) => setEditBio(e.target.value)}
+                  className="w-full rounded-xl border border-slate-300 p-2.5 text-sm"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={savingProfile}
+                className="w-full py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-extrabold text-sm"
+              >
+                {savingProfile ? 'Saving...' : 'Save Profile'}
               </button>
             </form>
           </div>
