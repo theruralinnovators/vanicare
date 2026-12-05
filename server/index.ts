@@ -648,6 +648,264 @@ app.post('/api/config/clear', (req, res) => {
   });
 });
 
+// ================= ISOLATED SOCIAL FEED (UNLOCKED VIA RVKCHAT + INSTABAN) =================
+interface SocialComment {
+  id: string;
+  author: string;
+  text: string;
+  createdAt: string;
+}
+
+interface SocialPost {
+  id: string;
+  author: string;
+  location?: string;
+  caption: string;
+  imageDataUrl?: string;
+  gradient?: string;
+  likedBy: string[];
+  comments: SocialComment[];
+  createdAt: string;
+}
+
+interface SocialStory {
+  id: string;
+  author: string;
+  text: string;
+  imageDataUrl?: string;
+  gradient: string;
+  createdAt: string;
+}
+
+interface SocialStore {
+  posts: SocialPost[];
+  stories: SocialStory[];
+}
+
+const SOCIAL_FILE = path.join(CHAT_DIR, 'social-feed.json');
+let socialMemory: SocialStore | null = null;
+
+function createSeedSocialStore(): SocialStore {
+  const now = Date.now();
+  return {
+    stories: [
+      {
+        id: 'story-welcome-1',
+        author: 'campus_vibes',
+        text: 'Welcome to the hidden feed! Drop a photo or story without signing in.',
+        gradient: 'from-amber-500 via-pink-500 to-purple-600',
+        createdAt: new Date(now - 3600_000).toISOString(),
+      },
+      {
+        id: 'story-welcome-2',
+        author: 'night_owl',
+        text: 'Late night hackathon sprint energy.',
+        gradient: 'from-teal-500 via-cyan-500 to-indigo-600',
+        createdAt: new Date(now - 1800_000).toISOString(),
+      },
+    ],
+    posts: [
+      {
+        id: 'post-welcome-1',
+        author: 'campus_vibes',
+        location: 'Hackathon Desk',
+        caption: 'Unlocked the hidden social feed! Double-tap to like, leave comments, or tap + to share your own photo or gradient card.',
+        gradient: 'from-rose-500 via-fuchsia-600 to-indigo-700',
+        likedBy: ['night_owl', 'pixel_dev'],
+        comments: [
+          {
+            id: 'cmt-1',
+            author: 'night_owl',
+            text: 'Clean feed + zero sign-in works great!',
+            createdAt: new Date(now - 1500_000).toISOString(),
+          },
+        ],
+        createdAt: new Date(now - 3200_000).toISOString(),
+      },
+    ],
+  };
+}
+
+function loadSocialStore(): SocialStore {
+  if (socialMemory) return socialMemory;
+  try {
+    if (fs.existsSync(SOCIAL_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(SOCIAL_FILE, 'utf-8')) as Partial<SocialStore>;
+      if (Array.isArray(parsed.posts) && Array.isArray(parsed.stories)) {
+        socialMemory = {
+          posts: parsed.posts.slice(0, 60),
+          stories: parsed.stories.slice(0, 30),
+        };
+        return socialMemory;
+      }
+    }
+  } catch {
+    // fall back to seed
+  }
+  socialMemory = createSeedSocialStore();
+  return socialMemory;
+}
+
+function saveSocialStore(store: SocialStore): void {
+  socialMemory = {
+    posts: store.posts.slice(0, 60),
+    stories: store.stories.slice(0, 30),
+  };
+  try {
+    if (!fs.existsSync(CHAT_DIR)) fs.mkdirSync(CHAT_DIR, { recursive: true });
+    fs.writeFileSync(SOCIAL_FILE, JSON.stringify(socialMemory, null, 2), 'utf-8');
+  } catch {
+    // ignore read-only disk errors
+  }
+}
+
+function verifySocialPasscode(req: express.Request): boolean {
+  const bodyPass = (req.body as { passcode?: string } | undefined)?.passcode;
+  const headerPass = req.headers['x-secret-passcode'];
+  const pass = String(bodyPass || headerPass || '').trim();
+  return pass === SECRET_CHAT_ROOM2_PASSCODE;
+}
+
+app.get('/api/social/feed', (req, res) => {
+  if (!verifySocialPasscode(req)) {
+    res.status(403).json({ error: 'Unauthorized' });
+    return;
+  }
+  res.json(loadSocialStore());
+});
+
+app.post('/api/social/posts', (req, res) => {
+  if (!verifySocialPasscode(req)) {
+    res.status(403).json({ error: 'Unauthorized' });
+    return;
+  }
+  const { author, caption, location, imageDataUrl, gradient } = (req.body || {}) as {
+    author?: string;
+    caption?: string;
+    location?: string;
+    imageDataUrl?: string;
+    gradient?: string;
+  };
+  if (!caption?.trim() && !imageDataUrl?.trim()) {
+    res.status(400).json({ error: 'Caption or image is required.' });
+    return;
+  }
+  const store = loadSocialStore();
+  const post: SocialPost = {
+    id: `post-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    author: (author?.trim() || 'guest').replace(/^@+/, '').slice(0, 24),
+    location: location?.trim().slice(0, 40) || undefined,
+    caption: (caption?.trim() || '').slice(0, 800),
+    imageDataUrl: imageDataUrl?.trim() || undefined,
+    gradient: gradient?.trim() || 'from-amber-500 via-rose-500 to-purple-600',
+    likedBy: [],
+    comments: [],
+    createdAt: new Date().toISOString(),
+  };
+  const updated: SocialStore = {
+    stories: store.stories,
+    posts: [post, ...store.posts].slice(0, 60),
+  };
+  saveSocialStore(updated);
+  res.status(201).json({ post, ...updated });
+});
+
+app.post('/api/social/posts/:id/like', (req, res) => {
+  if (!verifySocialPasscode(req)) {
+    res.status(403).json({ error: 'Unauthorized' });
+    return;
+  }
+  const actor = String((req.body as { actor?: string } | undefined)?.actor || 'guest')
+    .replace(/^@+/, '')
+    .trim()
+    .slice(0, 24);
+  const store = loadSocialStore();
+  const post = store.posts.find((p) => p.id === req.params.id);
+  if (!post) {
+    res.status(404).json({ error: 'Post not found.' });
+    return;
+  }
+  if (post.likedBy.includes(actor)) {
+    post.likedBy = post.likedBy.filter((u) => u !== actor);
+  } else {
+    post.likedBy.push(actor);
+  }
+  saveSocialStore(store);
+  res.json({ post, ...store });
+});
+
+app.post('/api/social/posts/:id/comment', (req, res) => {
+  if (!verifySocialPasscode(req)) {
+    res.status(403).json({ error: 'Unauthorized' });
+    return;
+  }
+  const { author, text } = (req.body || {}) as { author?: string; text?: string };
+  if (!text?.trim()) {
+    res.status(400).json({ error: 'Comment text is required.' });
+    return;
+  }
+  const store = loadSocialStore();
+  const post = store.posts.find((p) => p.id === req.params.id);
+  if (!post) {
+    res.status(404).json({ error: 'Post not found.' });
+    return;
+  }
+  post.comments.push({
+    id: `cmt-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+    author: (author?.trim() || 'guest').replace(/^@+/, '').slice(0, 24),
+    text: text.trim().slice(0, 300),
+    createdAt: new Date().toISOString(),
+  });
+  saveSocialStore(store);
+  res.status(201).json({ post, ...store });
+});
+
+app.post('/api/social/posts/:id/delete', (req, res) => {
+  if (!verifySocialPasscode(req)) {
+    res.status(403).json({ error: 'Unauthorized' });
+    return;
+  }
+  const store = loadSocialStore();
+  const updated: SocialStore = {
+    stories: store.stories,
+    posts: store.posts.filter((p) => p.id !== req.params.id),
+  };
+  saveSocialStore(updated);
+  res.json({ ok: true, deletedId: req.params.id, ...updated });
+});
+
+app.post('/api/social/stories', (req, res) => {
+  if (!verifySocialPasscode(req)) {
+    res.status(403).json({ error: 'Unauthorized' });
+    return;
+  }
+  const { author, text, imageDataUrl, gradient } = (req.body || {}) as {
+    author?: string;
+    text?: string;
+    imageDataUrl?: string;
+    gradient?: string;
+  };
+  if (!text?.trim() && !imageDataUrl?.trim()) {
+    res.status(400).json({ error: 'Story text or image is required.' });
+    return;
+  }
+  const store = loadSocialStore();
+  const story: SocialStory = {
+    id: `story-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+    author: (author?.trim() || 'guest').replace(/^@+/, '').slice(0, 24),
+    text: (text?.trim() || '').slice(0, 240),
+    imageDataUrl: imageDataUrl?.trim() || undefined,
+    gradient: gradient?.trim() || 'from-amber-500 via-pink-500 to-purple-600',
+    createdAt: new Date().toISOString(),
+  };
+  const updated: SocialStore = {
+    posts: store.posts,
+    stories: [story, ...store.stories].slice(0, 30),
+  };
+  saveSocialStore(updated);
+  res.status(201).json({ story, ...updated });
+});
+
 // Serve built frontend in local/VM production (Vercel CDN serves dist/ directly)
 if (!process.env.VERCEL) {
   const distDir = path.resolve(process.cwd(), 'dist');

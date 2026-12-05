@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { HeartPulse, KeyRound, Lock, Mic, Users, Wifi, WifiOff, X } from 'lucide-react';
 import { SecretChatModal } from './SecretChatModal';
+import { InstaSocialModal } from './InstaSocialModal';
 
 export type AppMode = 'patient' | 'volunteer';
 
@@ -426,7 +427,14 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
       )}
 
-      {activeChatSession && (
+      {activeChatSession && activeChatSession.room === 'secondary' && (
+        <InstaSocialModal
+          passcode={activeChatSession.passcode}
+          onClose={() => setActiveChatSession(null)}
+        />
+      )}
+
+      {activeChatSession && activeChatSession.room === 'primary' && (
         <SecretChatModal
           room={activeChatSession.room}
           passcode={activeChatSession.passcode}
